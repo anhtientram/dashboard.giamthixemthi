@@ -1,0 +1,1996 @@
+// js/app.js
+// Main UI controller, state management (localStorage + JSON backup), and 5-step workflow.
+
+import {
+  buildAllFilesZip,
+  buildFile1A_AssignmentXlsx,
+  buildFile1B_DecisionRosterXlsx,
+  buildFile2_ExamPaperReceiptXlsx,
+  buildFile3_PaperCollectionXlsx,
+  buildFile4_AttendanceXlsx,
+  getDocOrientation,
+  getExportFilenames,
+  renderPreviewHtml,
+} from './exporters.js';
+import {
+  generateBlankTeacherTemplateXlsx,
+  generateQuickRooms,
+  importRoomsFromExcel,
+  importRoomsFromPdf,
+  importTeacherWorkbook,
+  nextId,
+  parseRoomsFromText,
+} from './importers.js';
+import { createSyntheticDemoState } from './sample-data.js';
+import {
+  auditSchedule,
+  DEFAULT_RULES,
+  getSessionActiveRooms,
+  scheduleCouncil,
+} from './scheduler.js';
+import {
+  compareRoomNames,
+  formatFullName,
+  parseExamSubjects,
+  splitVietnameseName,
+  stripAccentsUpper,
+  subjectKeyToDisplay,
+} from './subjects.js';
+
+const STORAGE_KEY = 'xep_giam_thi_v1_state';
+
+let state = null;
+let currentStep = 1;
+let teacherSearch = '';
+let teacherSubjFilter = 'ALL';
+let activeSessionTabId = null;
+let scheduleSubTab = 'rooms'; // 'rooms' | 'teachers'
+let swapSelection = null; // { sessionId, roomId, role }
+let previewDocType = 'f1a';
+let previewSessionFilter = 'ALL';
+let seedCounter = 1001;
+
+// ============================================================================
+// INITIALIZATION & PERSISTENCE
+// ============================================================================
+function createEmptyCouncil(name = 'Hội đồng mới') {
+  const rooms = generateQuickRooms({
+    prefix: 'P',
+    from: 1,
+    to: 10,
+    exclude: '',
+    extra: '',
+    defaultCount: 28,
+    groundFloorRange: '1-4',
+  });
+  const roomIds = rooms.map((r) => r.id);
+  const sessions = [
+    {
+      id: nextId('buoi'),
+      code: 'T1',
+      weekday: 'THỨ NĂM',
+      date: '17/12/2026',
+      subject: 'NGỮ VĂN',
+      duration: "90'",
+      roomIds: [...roomIds],
+    },
+    {
+      id: nextId('buoi'),
+      code: 'T2',
+      weekday: 'THỨ BẢY',
+      date: '19/12/2026',
+      subject: 'TOÁN',
+      duration: "90'",
+      roomIds: [...roomIds],
+    },
+  ];
+  return {
+    id: nextId('hd'),
+    name,
+    cohortTitle: 'KHỐI 12 - NĂM HỌC 2026 - 2027',
+    examTitle: 'DANH SÁCH GIÁM THỊ COI THI CUỐI HỌC KỲ 1',
+    schoolYear: '2026 - 2027',
+    decisionText: '(đính kèm quyết định của Giám đốc TT.GDNN-GDTX Quận 12)',
+    sessionTimeInfo: '* BUỔI SÁNG: (Bắt đầu từ: 7g00)',
+    arrivalNote: '- Giám thị có mặt tại hội đồng thi lúc 6g45',
+    teachers: [],
+    rooms,
+    sessions,
+    dutyMatrix: {},
+    pins: {},
+    schedule: null,
+  };
+}
+
+function createInitialEmptyState() {
+  const council = createEmptyCouncil('Hội đồng 1');
+  return {
+    appMeta: {
+      orgLine1: 'SỞ GIÁO DỤC & ĐÀO TẠO TP. HỒ CHÍ MINH',
+      orgLine2: 'TRUNG TÂM GIÁO DỤC NGHỀ NGHIỆP',
+      orgLine3: 'GIÁO DỤC THƯỜNG XUYÊN QUẬN 12',
+      shortOrgName: 'TRUNG TÂM GDNN-GDTX QUẬN 12',
+      extraPapersPerRoom: 0,
+    },
+    rules: { ...DEFAULT_RULES },
+    masterTeachers: [],
+    councils: [council],
+    activeCouncilId: council.id,
+  };
+}
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.councils) && parsed.councils.length > 0) {
+        if (!parsed.rules) parsed.rules = { ...DEFAULT_RULES };
+        return parsed;
+      }
+    }
+  } catch (e) {
+    console.warn('Could not load saved state:', e);
+  }
+  const demo = createSyntheticDemoState();
+  demo.rules = { ...DEFAULT_RULES };
+  return demo;
+}
+
+function saveState() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch (e) {
+    console.warn('Could not persist state:', e);
+  }
+}
+
+function getActiveCouncil() {
+  return (
+    state.councils.find((c) => c.id === state.activeCouncilId) || state.councils[0]
+  );
+}
+
+function toast(msg, kind = 'ok') {
+  const host = document.getElementById('toast-container');
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  host.appendChild(el);
+  setTimeout(() => {
+    el.remove();
+  }, 4200);
+}
+
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function downloadBlob(bytes, filename, mime = 'application/octet-stream') {
+  const blob = new Blob([bytes], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+// ============================================================================
+// MODAL HELPERS
+// ============================================================================
+function openModal(html, onBind) {
+  const backdrop = document.getElementById('modal-backdrop');
+  const box = document.getElementById('modal-box');
+  box.innerHTML = html;
+  backdrop.classList.remove('hidden');
+  if (onBind) onBind(box, closeModal);
+}
+
+function closeModal() {
+  document.getElementById('modal-backdrop').classList.add('hidden');
+}
+
+// ============================================================================
+// RENDER SHELL
+// ============================================================================
+function render() {
+  saveState();
+  renderCouncilTabs();
+  renderStepper();
+  const council = getActiveCouncil();
+  if (!council.sessions.some((s) => s.id === activeSessionTabId)) {
+    activeSessionTabId = council.sessions[0]?.id || null;
+  }
+
+  const main = document.getElementById('main-content');
+  if (currentStep === 1) renderStep1(main, council);
+  else if (currentStep === 2) renderStep2(main, council);
+  else if (currentStep === 3) renderStep3(main, council);
+  else if (currentStep === 4) renderStep4(main, council);
+  else if (currentStep === 5) renderStep5(main, council);
+}
+
+function renderCouncilTabs() {
+  const el = document.getElementById('council-tabs');
+  el.innerHTML = state.councils
+    .map(
+      (c) => `
+      <button class="council-tab ${c.id === state.activeCouncilId ? 'active' : ''}" data-cid="${esc(c.id)}">
+        🏫 ${esc(c.name)} (${c.teachers.length} GV · ${c.rooms.length} phòng)
+      </button>
+    `
+    )
+    .join('');
+  el.querySelectorAll('.council-tab').forEach((btn) => {
+    btn.onclick = () => {
+      state.activeCouncilId = btn.dataset.cid;
+      activeSessionTabId = null;
+      swapSelection = null;
+      render();
+    };
+  });
+}
+
+function renderStepper() {
+  document.querySelectorAll('#stepper .step-btn').forEach((btn) => {
+    btn.classList.toggle('active', Number(btn.dataset.step) === currentStep);
+  });
+}
+
+// ============================================================================
+// STEP 1: THÔNG TIN KỲ THI & DANH SÁCH GIÁO VIÊN
+// ============================================================================
+function renderStep1(main, council) {
+  const subjectsSet = Array.from(new Set(council.teachers.map((t) => t.subject).filter(Boolean))).sort((a, b) =>
+    a.localeCompare(b, 'vi')
+  );
+
+  const filteredTeachers = council.teachers.filter((t) => {
+    if (teacherSubjFilter !== 'ALL' && t.subject !== teacherSubjFilter) return false;
+    if (teacherSearch.trim()) {
+      const q = stripAccentsUpper(teacherSearch);
+      const hay = stripAccentsUpper(`${t.ho} ${t.ten} ${t.subject} ${t.note}`);
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const weakCount = council.teachers.filter((t) => t.healthLimited).length;
+  const roomNameMap = new Map(council.rooms.map((r) => [r.id, r.name]));
+
+  main.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">1. Thông tin Hội đồng thi &amp; Tiêu đề biểu mẫu</h2>
+          <p class="card-desc">Thông tin này sẽ hiển thị đồng bộ trên tất cả 4 bộ file đầu ra.</p>
+        </div>
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label>Tên Hội đồng (Tab)</label>
+          <input type="text" id="meta-name" value="${esc(council.name)}" />
+        </div>
+        <div class="field">
+          <label>Tiêu đề kỳ thi</label>
+          <input type="text" id="meta-examTitle" value="${esc(council.examTitle)}" />
+        </div>
+        <div class="field">
+          <label>Khối / Cơ sở / Đợt thi</label>
+          <input type="text" id="meta-cohortTitle" value="${esc(council.cohortTitle)}" />
+        </div>
+        <div class="field">
+          <label>Năm học</label>
+          <input type="text" id="meta-schoolYear" value="${esc(council.schoolYear)}" />
+        </div>
+        <div class="field">
+          <label>Số Quyết định đính kèm (File 1B)</label>
+          <input type="text" id="meta-decisionText" value="${esc(council.decisionText)}" />
+        </div>
+        <div class="field">
+          <label>Giờ bắt đầu buổi thi</label>
+          <input type="text" id="meta-sessionTimeInfo" value="${esc(council.sessionTimeInfo)}" />
+        </div>
+        <div class="field">
+          <label>Lưu ý giờ có mặt (File 1B)</label>
+          <input type="text" id="meta-arrivalNote" value="${esc(council.arrivalNote)}" />
+        </div>
+        <div class="field">
+          <label>Đơn vị chủ quản (Dòng 1–3)</label>
+          <input type="text" id="meta-shortOrg" value="${esc(state.appMeta.shortOrgName)}" />
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">2. Nhập file Excel danh sách Giáo viên toàn trường</h2>
+          <p class="card-desc">Tự động nhận diện cả <strong>file Excel danh sách giáo viên đơn giản</strong> lẫn <strong>file mẫu DS GIÁM THỊ COI THI (nhiều sheet)</strong>.</p>
+        </div>
+        <button class="btn btn-sm btn-outline" id="btn-dl-template">⬇ Tải file Excel mẫu nhập GV</button>
+      </div>
+      <div class="dropzone" id="teacher-dropzone">
+        <div class="dropzone-title">📥 Kéo thả file Excel (.xlsx) hoặc CSV (.csv) vào đây, hoặc bấm để chọn file</div>
+        <div class="dropzone-sub">Hỗ trợ đọc trực tiếp file <code>DS GIÁM THỊ COI THI_HK1.xlsx</code> (tách luôn các sheet khối/cơ sở) hoặc bảng danh sách GV bất kỳ có cột Họ, Tên, Môn dạy.</div>
+        <input type="file" id="input-teacher-file" accept=".xlsx,.csv,.tsv" hidden />
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">3. Danh sách Giáo viên Hội đồng (${council.teachers.length} người · ${weakCount} sức khoẻ yếu)</h2>
+          <p class="card-desc">Đánh dấu ❤️ <strong>Sức khoẻ yếu</strong> và chọn các phòng ưu tiên (ví dụ tầng trệt P1–P6) để app tự động xếp đúng phòng hoặc điều chỉnh thủ công ở Bước 4.</p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-sm btn-primary" id="btn-add-teacher">+ Thêm Giáo viên</button>
+          ${
+            state.masterTeachers.length > 0
+              ? `<button class="btn btn-sm btn-outline" id="btn-pull-master">📋 Chọn từ DS toàn trường (${state.masterTeachers.length})</button>`
+              : ''
+          }
+        </div>
+      </div>
+
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+        <input type="text" id="teacher-search" placeholder="🔍 Tìm theo tên, môn dạy, ghi chú..." value="${esc(teacherSearch)}" style="max-width:300px" />
+        <select id="teacher-subj-filter" style="max-width:190px">
+          <option value="ALL">Tất cả môn (${council.teachers.length})</option>
+          ${subjectsSet.map((s) => `<option value="${esc(s)}" ${teacherSubjFilter === s ? 'selected' : ''}>Môn: ${esc(s)}</option>`).join('')}
+        </select>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th class="c" style="width:46px">TT</th>
+              <th>HỌ ĐỆM</th>
+              <th>TÊN</th>
+              <th>MÔN DẠY / VAI TRÒ</th>
+              <th class="c">SỨC KHOẺ YẾU</th>
+              <th>PHÒNG ƯU TIÊN</th>
+              <th>GHI CHÚ</th>
+              <th class="c" style="width:90px">THAO TÁC</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              filteredTeachers.length === 0
+                ? `<tr><td colspan="8" class="c" style="padding:20px;color:#64748b">Chưa có giáo viên nào. Hãy tải file Excel hoặc bấm "+ Thêm Giáo viên".</td></tr>`
+                : filteredTeachers
+                    .map((t, idx) => {
+                      const allowedLabels = (t.allowedRooms || [])
+                        .map((rid) => roomNameMap.get(rid))
+                        .filter(Boolean);
+                      return `<tr>
+                        <td class="c">${idx + 1}</td>
+                        <td><input type="text" class="gv-edit" data-id="${t.id}" data-field="ho" value="${esc(t.ho)}" /></td>
+                        <td><input type="text" class="gv-edit" data-id="${t.id}" data-field="ten" value="${esc(t.ten)}" style="font-weight:700" /></td>
+                        <td><input type="text" class="gv-edit" data-id="${t.id}" data-field="subject" value="${esc(t.subject)}" /></td>
+                        <td class="c">
+                          <label style="cursor:pointer;display:inline-flex;align-items:center;gap:4px">
+                            <input type="checkbox" class="gv-health-toggle" data-id="${t.id}" ${t.healthLimited ? 'checked' : ''} />
+                            ${t.healthLimited ? '<span class="badge badge-danger">❤️ Yếu</span>' : '<span class="badge badge-gray">Bình thường</span>'}
+                          </label>
+                        </td>
+                        <td>
+                          ${
+                            t.healthLimited
+                              ? `<button class="btn btn-xs btn-outline btn-pick-rooms" data-id="${t.id}">
+                                  ${allowedLabels.length ? `📍 ${esc(allowedLabels.join(', '))}` : '📍 Chọn phòng ưu tiên'}
+                                </button>`
+                              : '<span style="color:#94a3b8;font-size:12px">—</span>'
+                          }
+                        </td>
+                        <td><input type="text" class="gv-edit" data-id="${t.id}" data-field="note" value="${esc(t.note || '')}" placeholder="Ghi chú..." /></td>
+                        <td class="c">
+                          <button class="btn btn-xs btn-ghost-danger btn-del-gv" data-id="${t.id}">Xoá</button>
+                        </td>
+                      </tr>`;
+                    })
+                    .join('')
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="step-footer">
+      <span></span>
+      <button class="btn btn-primary" id="btn-next-1">Tiếp theo: Phòng thi &amp; Buổi thi →</button>
+    </div>
+  `;
+
+  // Bind metadata inputs
+  const bindMeta = (id, fn) => {
+    const inp = document.getElementById(id);
+    if (inp) {
+      inp.onchange = () => {
+        fn(inp.value);
+        saveState();
+        renderCouncilTabs();
+      };
+    }
+  };
+  bindMeta('meta-name', (v) => (council.name = v.trim() || council.name));
+  bindMeta('meta-examTitle', (v) => (council.examTitle = v));
+  bindMeta('meta-cohortTitle', (v) => (council.cohortTitle = v));
+  bindMeta('meta-schoolYear', (v) => (council.schoolYear = v));
+  bindMeta('meta-decisionText', (v) => (council.decisionText = v));
+  bindMeta('meta-sessionTimeInfo', (v) => (council.sessionTimeInfo = v));
+  bindMeta('meta-arrivalNote', (v) => (council.arrivalNote = v));
+  bindMeta('meta-shortOrg', (v) => (state.appMeta.shortOrgName = v));
+
+  // Download template
+  document.getElementById('btn-dl-template').onclick = async () => {
+    const bytes = await generateBlankTeacherTemplateXlsx();
+    downloadBlob(bytes, 'Mau_Danh_Sach_Giao_Vien_Toan_Truong.xlsx');
+    toast('Đã tải file Excel mẫu danh sách giáo viên.');
+  };
+
+  // Teacher file upload (click + drag/drop)
+  const dz = document.getElementById('teacher-dropzone');
+  const fileInp = document.getElementById('input-teacher-file');
+  dz.onclick = () => fileInp.click();
+  dz.ondragover = (e) => {
+    e.preventDefault();
+    dz.classList.add('dragover');
+  };
+  dz.ondragleave = () => dz.classList.remove('dragover');
+  dz.ondrop = (e) => {
+    e.preventDefault();
+    dz.classList.remove('dragover');
+    if (e.dataTransfer.files[0]) handleTeacherFileUpload(e.dataTransfer.files[0]);
+  };
+  fileInp.onchange = () => {
+    if (fileInp.files[0]) handleTeacherFileUpload(fileInp.files[0]);
+  };
+
+  // Search & filter
+  document.getElementById('teacher-search').oninput = (e) => {
+    teacherSearch = e.target.value;
+    render();
+    const el = document.getElementById('teacher-search');
+    if (el) {
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    }
+  };
+  document.getElementById('teacher-subj-filter').onchange = (e) => {
+    teacherSubjFilter = e.target.value;
+    render();
+  };
+
+  // Add teacher
+  document.getElementById('btn-add-teacher').onclick = () => {
+    openModal(
+      `
+      <h3 style="margin-top:0">Thêm Giáo viên mới</h3>
+      <div class="form-grid">
+        <div class="field"><label>Họ và tên (hoặc Họ đệm)</label><input id="new-gv-name" type="text" placeholder="VD: Nguyễn Văn AN" /></div>
+        <div class="field"><label>Môn dạy / Vai trò</label><input id="new-gv-subj" type="text" placeholder="VD: Toán, Văn, Lý, Học vụ, GT..." /></div>
+      </div>
+      <div style="margin-top:10px">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="checkbox" id="new-gv-weak" /> ❤️ Giáo viên có sức khoẻ yếu (ưu tiên phòng tầng trệt)
+        </label>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
+        <button class="btn btn-outline" id="m-cancel">Huỷ</button>
+        <button class="btn btn-primary" id="m-save">Thêm vào Hội đồng</button>
+      </div>
+    `,
+      (box, close) => {
+        box.querySelector('#m-cancel').onclick = close;
+        box.querySelector('#m-save').onclick = () => {
+          const full = box.querySelector('#new-gv-name').value.trim();
+          const subj = box.querySelector('#new-gv-subj').value.trim() || 'Khác';
+          const weak = box.querySelector('#new-gv-weak').checked;
+          if (!full) {
+            toast('Vui lòng nhập họ và tên giáo viên.', 'warn');
+            return;
+          }
+          const { ho, ten } = splitVietnameseName(full);
+          const groundIds = council.rooms.filter((r) => r.zone === 'Tầng trệt').map((r) => r.id);
+          const newT = {
+            id: nextId('gv'),
+            ho,
+            ten,
+            subject: subj,
+            defaultDuty: 'x',
+            healthLimited: weak,
+            allowedRooms: weak ? groundIds : [],
+            note: weak ? 'Sức khoẻ yếu' : '',
+          };
+          council.teachers.push(newT);
+          state.masterTeachers.push({ ...newT });
+          council.dutyMatrix[newT.id] = {};
+          council.sessions.forEach((s) => {
+            council.dutyMatrix[newT.id][s.id] = 'x';
+          });
+          close();
+          render();
+          toast(`Đã thêm ${formatFullName(ho, ten)}.`);
+        };
+      }
+    );
+  };
+
+  // Pull from master teachers
+  const pullBtn = document.getElementById('btn-pull-master');
+  if (pullBtn) {
+    pullBtn.onclick = () => openPullMasterModal(council);
+  }
+
+  // Inline edits
+  main.querySelectorAll('.gv-edit').forEach((inp) => {
+    inp.onchange = () => {
+      const t = council.teachers.find((x) => x.id === inp.dataset.id);
+      if (!t) return;
+      const val = inp.value.trim();
+      t[inp.dataset.field] = inp.dataset.field === 'ten' ? val.toUpperCase() : val;
+      saveState();
+    };
+  });
+
+  main.querySelectorAll('.gv-health-toggle').forEach((chk) => {
+    chk.onchange = () => {
+      const t = council.teachers.find((x) => x.id === chk.dataset.id);
+      if (!t) return;
+      t.healthLimited = chk.checked;
+      if (t.healthLimited && (!t.allowedRooms || t.allowedRooms.length === 0)) {
+        t.allowedRooms = council.rooms.filter((r) => r.zone === 'Tầng trệt').map((r) => r.id);
+      }
+      render();
+    };
+  });
+
+  main.querySelectorAll('.btn-pick-rooms').forEach((btn) => {
+    btn.onclick = () => {
+      const t = council.teachers.find((x) => x.id === btn.dataset.id);
+      if (t) openPickAllowedRoomsModal(council, t);
+    };
+  });
+
+  main.querySelectorAll('.btn-del-gv').forEach((btn) => {
+    btn.onclick = () => {
+      council.teachers = council.teachers.filter((x) => x.id !== btn.dataset.id);
+      delete council.dutyMatrix[btn.dataset.id];
+      render();
+    };
+  });
+
+  document.getElementById('btn-next-1').onclick = () => {
+    currentStep = 2;
+    render();
+  };
+}
+
+async function handleTeacherFileUpload(file) {
+  try {
+    const buf = await file.arrayBuffer();
+    const res = await importTeacherWorkbook(buf, file.name);
+    if (res.mode === 'matrix' && res.councils.length > 0) {
+      state.masterTeachers = res.teachers;
+      state.councils = res.councils;
+      state.activeCouncilId = res.councils[0].id;
+      activeSessionTabId = null;
+      swapSelection = null;
+      toast(
+        `Đã nhập thành công ${res.councils.length} hội đồng từ "${file.name}" (${res.teachers.length} giáo viên toàn trường).`
+      );
+      render();
+    } else if (res.mode === 'simple') {
+      state.masterTeachers = res.teachers;
+      const council = getActiveCouncil();
+      council.teachers = res.teachers.map((t) => ({ ...t }));
+      council.dutyMatrix = {};
+      council.teachers.forEach((t) => {
+        council.dutyMatrix[t.id] = {};
+        council.sessions.forEach((s) => {
+          council.dutyMatrix[t.id][s.id] = t.defaultDuty || 'x';
+        });
+      });
+      council.schedule = null;
+      toast(`Đã nhập ${res.teachers.length} giáo viên vào hội đồng "${council.name}".`);
+      render();
+    }
+  } catch (err) {
+    console.error(err);
+    toast(err.message || 'Lỗi khi đọc file Excel.', 'err');
+  }
+}
+
+function openPickAllowedRoomsModal(council, teacher) {
+  const allowedSet = new Set(teacher.allowedRooms || []);
+  openModal(
+    `
+    <h3 style="margin-top:0">Chọn phòng ưu tiên cho ${esc(formatFullName(teacher.ho, teacher.ten))}</h3>
+    <p style="font-size:13px;color:#475569;margin-top:0">Các phòng tô viền xanh là phòng được đánh dấu <strong>Tầng trệt</strong>.</p>
+    <div style="display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+      <button class="btn btn-xs btn-outline" id="m-sel-ground">Chọn tất cả phòng Tầng trệt</button>
+      <button class="btn btn-xs btn-outline" id="m-sel-clear">Bỏ chọn hết</button>
+    </div>
+    <div class="room-chip-grid">
+      ${council.rooms
+        .map(
+          (r) => `
+          <label class="room-chip ${r.zone === 'Tầng trệt' ? 'ground' : ''}">
+            <input type="checkbox" class="m-rm-chk" value="${r.id}" ${allowedSet.has(r.id) ? 'checked' : ''} />
+            <span>${esc(r.name)} (${r.studentCount} HS)</span>
+          </label>
+        `
+        )
+        .join('')}
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
+      <button class="btn btn-outline" id="m-cancel">Đóng</button>
+      <button class="btn btn-primary" id="m-save">Lưu phòng ưu tiên</button>
+    </div>
+  `,
+    (box, close) => {
+      const groundIds = new Set(council.rooms.filter((r) => r.zone === 'Tầng trệt').map((r) => r.id));
+      box.querySelector('#m-sel-ground').onclick = () => {
+        box.querySelectorAll('.m-rm-chk').forEach((c) => {
+          c.checked = groundIds.has(c.value);
+        });
+      };
+      box.querySelector('#m-sel-clear').onclick = () => {
+        box.querySelectorAll('.m-rm-chk').forEach((c) => (c.checked = false));
+      };
+      box.querySelector('#m-cancel').onclick = close;
+      box.querySelector('#m-save').onclick = () => {
+        teacher.allowedRooms = Array.from(box.querySelectorAll('.m-rm-chk'))
+          .filter((c) => c.checked)
+          .map((c) => c.value);
+        close();
+        render();
+      };
+    }
+  );
+}
+
+function openPullMasterModal(council) {
+  const existingKeys = new Set(council.teachers.map((t) => stripAccentsUpper(`${t.ho} ${t.ten}`)));
+  const available = state.masterTeachers.filter(
+    (t) => !existingKeys.has(stripAccentsUpper(`${t.ho} ${t.ten}`))
+  );
+  openModal(
+    `
+    <h3 style="margin-top:0">Chọn thêm Giáo viên từ DS toàn trường</h3>
+    ${
+      available.length === 0
+        ? '<p>Tất cả giáo viên trong danh sách toàn trường đã có mặt trong Hội đồng này.</p>'
+        : `
+          <div style="margin-bottom:8px">
+            <button class="btn btn-xs btn-outline" id="m-all">Chọn tất cả (${available.length})</button>
+          </div>
+          <div class="room-chip-grid" style="max-height:320px">
+            ${available
+              .map(
+                (t, idx) => `
+              <label class="room-chip">
+                <input type="checkbox" class="m-gv-chk" value="${idx}" />
+                <span>${esc(formatFullName(t.ho, t.ten))} (${esc(t.subject)})</span>
+              </label>
+            `
+              )
+              .join('')}
+          </div>
+        `
+    }
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
+      <button class="btn btn-outline" id="m-cancel">Đóng</button>
+      ${available.length ? '<button class="btn btn-primary" id="m-add">Thêm vào Hội đồng</button>' : ''}
+    </div>
+  `,
+    (box, close) => {
+      box.querySelector('#m-cancel').onclick = close;
+      const allBtn = box.querySelector('#m-all');
+      if (allBtn) {
+        allBtn.onclick = () => box.querySelectorAll('.m-gv-chk').forEach((c) => (c.checked = true));
+      }
+      const addBtn = box.querySelector('#m-add');
+      if (addBtn) {
+        addBtn.onclick = () => {
+          let added = 0;
+          box.querySelectorAll('.m-gv-chk').forEach((c) => {
+            if (!c.checked) return;
+            const src = available[Number(c.value)];
+            const copy = { ...src, id: nextId('gv'), allowedRooms: [] };
+            council.teachers.push(copy);
+            council.dutyMatrix[copy.id] = {};
+            council.sessions.forEach((s) => {
+              council.dutyMatrix[copy.id][s.id] = src.defaultDuty || 'x';
+            });
+            added++;
+          });
+          close();
+          render();
+          toast(`Đã thêm ${added} giáo viên vào hội đồng.`);
+        };
+      }
+    }
+  );
+}
+
+// ============================================================================
+// STEP 2: PHÒNG THI & BUỔI THI
+// ============================================================================
+function renderStep2(main, council) {
+  const totalStudents = council.rooms.reduce((s, r) => s + (Number(r.studentCount) || 0), 0);
+
+  main.innerHTML = `
+    <div class="grid-2">
+      <!-- Left: Room Management -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">1. Danh sách Phòng thi (${council.rooms.length} phòng · ${totalStudents} thí sinh)</h2>
+            <p class="card-desc">Tên phòng &amp; sĩ số sẽ tự động đồng bộ vào Đề thi, Thu bài, Điểm danh.</p>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <label class="btn btn-sm btn-outline file-btn">
+              📄 Nhập PDF Thống kê KTTT
+              <input type="file" id="input-room-pdf" accept=".pdf" hidden />
+            </label>
+            <label class="btn btn-sm btn-outline file-btn">
+              📊 Nhập Excel/CSV Phòng
+              <input type="file" id="input-room-xlsx" accept=".xlsx,.csv" hidden />
+            </label>
+          </div>
+        </div>
+
+        <details style="margin-bottom:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px">
+          <summary style="cursor:pointer;font-weight:700;color:#1d4ed8">⚡ Tạo nhanh dãy phòng hoặc Dán từ Excel/PDF</summary>
+          <div class="form-grid" style="margin-top:10px">
+            <div class="field"><label>Tiền tố</label><input type="text" id="qr-prefix" value="P" /></div>
+            <div class="field"><label>Từ số</label><input type="number" id="qr-from" value="1" /></div>
+            <div class="field"><label>Đến số</label><input type="number" id="qr-to" value="42" /></div>
+            <div class="field"><label>Bỏ qua số</label><input type="text" id="qr-exclude" value="13" /></div>
+            <div class="field"><label>Phòng đặc biệt thêm</label><input type="text" id="qr-extra" value="CN1, CN2, HT1, HT2" /></div>
+            <div class="field"><label>Sĩ số mặc định</label><input type="number" id="qr-cnt" value="28" /></div>
+            <div class="field"><label>Đánh dấu Tầng trệt</label><input type="text" id="qr-gf" value="1-6" /></div>
+          </div>
+          <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-sm btn-primary" id="btn-gen-rooms">Tạo danh sách phòng (thay thế)</button>
+            <button class="btn btn-sm btn-outline" id="btn-paste-rooms">📋 Dán danh sách phòng từ Excel/PDF</button>
+          </div>
+        </details>
+
+        <div style="margin-bottom:8px;display:flex;gap:8px">
+          <button class="btn btn-sm btn-outline" id="btn-add-room">+ Thêm 1 phòng</button>
+          <button class="btn btn-sm btn-outline" id="btn-sort-rooms">↕ Sắp xếp tên phòng</button>
+        </div>
+
+        <div class="table-wrap" style="max-height:420px">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="c" style="width:44px">TT</th>
+                <th>TÊN PHÒNG</th>
+                <th class="c" style="width:90px">SỐ THÍ SINH</th>
+                <th>KHU VỰC / TẦNG</th>
+                <th class="c" style="width:65px">XOÁ</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${council.rooms
+                .map(
+                  (rm, idx) => `
+                  <tr>
+                    <td class="c">${idx + 1}</td>
+                    <td><input type="text" class="rm-edit" data-id="${rm.id}" data-field="name" value="${esc(rm.name)}" style="font-weight:700" /></td>
+                    <td><input type="number" class="rm-edit" data-id="${rm.id}" data-field="studentCount" value="${rm.studentCount}" min="0" /></td>
+                    <td>
+                      <select class="rm-edit" data-id="${rm.id}" data-field="zone">
+                        <option value="" ${!rm.zone ? 'selected' : ''}>—</option>
+                        <option value="Tầng trệt" ${rm.zone === 'Tầng trệt' ? 'selected' : ''}>Tầng trệt</option>
+                        <option value="Lầu 1" ${rm.zone === 'Lầu 1' ? 'selected' : ''}>Lầu 1</option>
+                        <option value="Lầu 2" ${rm.zone === 'Lầu 2' ? 'selected' : ''}>Lầu 2</option>
+                        <option value="Lầu 3" ${rm.zone === 'Lầu 3' ? 'selected' : ''}>Lầu 3</option>
+                      </select>
+                    </td>
+                    <td class="c"><button class="btn btn-xs btn-ghost-danger btn-del-rm" data-id="${rm.id}">Xoá</button></td>
+                  </tr>
+                `
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Right: Exam Sessions -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">2. Danh sách Buổi thi / Môn thi (${council.sessions.length} buổi)</h2>
+            <p class="card-desc">Hệ thống tự nhận diện môn thi (kể cả môn tổ hợp như <code>HOÁ/SỬ-SINH/ĐỊA</code>) để tránh xếp trùng GV dạy môn đó.</p>
+          </div>
+          <button class="btn btn-sm btn-primary" id="btn-add-session">+ Thêm Buổi thi</button>
+        </div>
+
+        <div class="table-wrap" style="max-height:500px">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:58px">MÃ</th>
+                <th style="width:95px">THỨ</th>
+                <th style="width:105px">NGÀY THI</th>
+                <th>MÔN THI</th>
+                <th style="width:68px">THỜI GIAN</th>
+                <th class="c" style="width:105px">PHÒNG THI</th>
+                <th class="c" style="width:60px">XOÁ</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${council.sessions
+                .map((s) => {
+                  const detected = parseExamSubjects(s.subject);
+                  const activeCnt = getSessionActiveRooms(council, s).length;
+                  return `<tr>
+                    <td><input type="text" class="ss-edit" data-id="${s.id}" data-field="code" value="${esc(s.code)}" /></td>
+                    <td><input type="text" class="ss-edit" data-id="${s.id}" data-field="weekday" value="${esc(s.weekday)}" /></td>
+                    <td><input type="text" class="ss-edit" data-id="${s.id}" data-field="date" value="${esc(s.date)}" /></td>
+                    <td>
+                      <input type="text" class="ss-edit" data-id="${s.id}" data-field="subject" value="${esc(s.subject)}" style="font-weight:700" />
+                      <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">
+                        ${
+                          detected.length > 0
+                            ? detected.map((k) => `<span class="badge badge-blue">${subjectKeyToDisplay(k)}</span>`).join('')
+                            : '<span class="badge badge-gray">Chưa nhận diện môn</span>'
+                        }
+                      </div>
+                    </td>
+                    <td><input type="text" class="ss-edit" data-id="${s.id}" data-field="duration" value="${esc(s.duration)}" /></td>
+                    <td class="c">
+                      <button class="btn btn-xs btn-outline btn-sess-rooms" data-id="${s.id}">${activeCnt}/${council.rooms.length} phòng</button>
+                    </td>
+                    <td class="c"><button class="btn btn-xs btn-ghost-danger btn-del-ss" data-id="${s.id}">Xoá</button></td>
+                  </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="step-footer">
+      <button class="btn btn-outline" id="btn-prev-2">← Bước 1: Giáo viên</button>
+      <button class="btn btn-primary" id="btn-next-2">Tiếp theo: Lịch trực (x / VP / GS) →</button>
+    </div>
+  `;
+
+  // Room uploads
+  document.getElementById('input-room-pdf').onchange = async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    try {
+      const buf = await f.arrayBuffer();
+      const groups = await importRoomsFromPdf(buf);
+      openPdfGroupPickerModal(council, groups);
+    } catch (err) {
+      toast(err.message || 'Không đọc được file PDF.', 'err');
+    }
+  };
+
+  document.getElementById('input-room-xlsx').onchange = async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    try {
+      const buf = await f.arrayBuffer();
+      const rms = await importRoomsFromExcel(buf, f.name);
+      if (rms.length === 0) throw new Error('Không tìm thấy dòng phòng thi hợp lệ.');
+      applyNewRooms(council, rms);
+      toast(`Đã nhập ${rms.length} phòng thi từ "${f.name}".`);
+      render();
+    } catch (err) {
+      toast(err.message || 'Lỗi khi nhập phòng thi.', 'err');
+    }
+  };
+
+  document.getElementById('btn-gen-rooms').onclick = () => {
+    const rms = generateQuickRooms({
+      prefix: document.getElementById('qr-prefix').value.trim() || 'P',
+      from: parseInt(document.getElementById('qr-from').value, 10) || 1,
+      to: parseInt(document.getElementById('qr-to').value, 10) || 10,
+      exclude: document.getElementById('qr-exclude').value,
+      extra: document.getElementById('qr-extra').value,
+      defaultCount: parseInt(document.getElementById('qr-cnt').value, 10) || 28,
+      groundFloorRange: document.getElementById('qr-gf').value,
+    });
+    applyNewRooms(council, rms);
+    toast(`Đã tạo ${rms.length} phòng thi.`);
+    render();
+  };
+
+  document.getElementById('btn-paste-rooms').onclick = () => {
+    openModal(
+      `
+      <h3 style="margin-top:0">Dán danh sách phòng thi từ Excel / PDF</h3>
+      <p style="font-size:13px;color:#475569">Mỗi dòng gồm: <code>Tên phòng</code> và <code>Số thí sinh</code> (ví dụ: <code>P1 30</code> hoặc copy trực tiếp 2–3 cột từ bảng Thống kê KTTT).</p>
+      <textarea id="paste-rooms-txt" rows="10" placeholder="10 P1 30&#10;10 P2 30&#10;10 P3 28"></textarea>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+        <button class="btn btn-outline" id="m-cancel">Huỷ</button>
+        <button class="btn btn-primary" id="m-apply">Áp dụng (thay thế DS phòng)</button>
+      </div>
+    `,
+      (box, close) => {
+        box.querySelector('#m-cancel').onclick = close;
+        box.querySelector('#m-apply').onclick = () => {
+          const rms = parseRoomsFromText(box.querySelector('#paste-rooms-txt').value);
+          if (rms.length === 0) {
+            toast('Không nhận diện được dòng phòng thi nào.', 'warn');
+            return;
+          }
+          applyNewRooms(council, rms);
+          close();
+          render();
+          toast(`Đã nhập ${rms.length} phòng thi.`);
+        };
+      }
+    );
+  };
+
+  document.getElementById('btn-add-room').onclick = () => {
+    const newRm = {
+      id: nextId('rm'),
+      name: `P${council.rooms.length + 1}`,
+      studentCount: 28,
+      zone: '',
+    };
+    council.rooms.push(newRm);
+    council.sessions.forEach((s) => {
+      if (Array.isArray(s.roomIds)) s.roomIds.push(newRm.id);
+    });
+    render();
+  };
+
+  document.getElementById('btn-sort-rooms').onclick = () => {
+    council.rooms.sort((a, b) => compareRoomNames(a.name, b.name));
+    render();
+  };
+
+  main.querySelectorAll('.rm-edit').forEach((inp) => {
+    inp.onchange = () => {
+      const rm = council.rooms.find((x) => x.id === inp.dataset.id);
+      if (!rm) return;
+      rm[inp.dataset.field] =
+        inp.dataset.field === 'studentCount' ? Number(inp.value) || 0 : inp.value.trim();
+      saveState();
+      renderCouncilTabs();
+    };
+  });
+
+  main.querySelectorAll('.btn-del-rm').forEach((btn) => {
+    btn.onclick = () => {
+      council.rooms = council.rooms.filter((x) => x.id !== btn.dataset.id);
+      council.sessions.forEach((s) => {
+        if (Array.isArray(s.roomIds)) s.roomIds = s.roomIds.filter((id) => id !== btn.dataset.id);
+      });
+      render();
+    };
+  });
+
+  document.getElementById('btn-add-session').onclick = () => {
+    const newSess = {
+      id: nextId('buoi'),
+      code: `T${council.sessions.length + 1}`,
+      weekday: 'THỨ HAI',
+      date: '',
+      subject: 'MÔN MỚI',
+      duration: "45'",
+      roomIds: council.rooms.map((r) => r.id),
+    };
+    council.sessions.push(newSess);
+    council.teachers.forEach((t) => {
+      if (!council.dutyMatrix[t.id]) council.dutyMatrix[t.id] = {};
+      council.dutyMatrix[t.id][newSess.id] = t.defaultDuty || 'x';
+    });
+    render();
+  };
+
+  main.querySelectorAll('.ss-edit').forEach((inp) => {
+    inp.onchange = () => {
+      const s = council.sessions.find((x) => x.id === inp.dataset.id);
+      if (!s) return;
+      s[inp.dataset.field] = inp.value.trim();
+      if (inp.dataset.field === 'subject') render();
+      else saveState();
+    };
+  });
+
+  main.querySelectorAll('.btn-sess-rooms').forEach((btn) => {
+    btn.onclick = () => {
+      const sess = council.sessions.find((x) => x.id === btn.dataset.id);
+      if (sess) openSessionRoomPickerModal(council, sess);
+    };
+  });
+
+  main.querySelectorAll('.btn-del-ss').forEach((btn) => {
+    btn.onclick = () => {
+      if (council.sessions.length <= 1) {
+        toast('Cần giữ lại ít nhất 1 buổi thi.', 'warn');
+        return;
+      }
+      council.sessions = council.sessions.filter((x) => x.id !== btn.dataset.id);
+      render();
+    };
+  });
+
+  document.getElementById('btn-prev-2').onclick = () => {
+    currentStep = 1;
+    render();
+  };
+  document.getElementById('btn-next-2').onclick = () => {
+    currentStep = 3;
+    render();
+  };
+}
+
+function applyNewRooms(council, newRooms) {
+  council.rooms = newRooms;
+  const allIds = newRooms.map((r) => r.id);
+  council.sessions.forEach((s) => {
+    s.roomIds = [...allIds];
+  });
+  council.pins = {};
+  council.schedule = null;
+  // Reset teacher allowedRooms cleanly to ground floor if weak-health
+  const gfIds = newRooms.filter((r) => r.zone === 'Tầng trệt').map((r) => r.id);
+  council.teachers.forEach((t) => {
+    if (t.healthLimited) t.allowedRooms = [...gfIds];
+    else t.allowedRooms = [];
+  });
+}
+
+function openPdfGroupPickerModal(council, groups) {
+  openModal(
+    `
+    <h3 style="margin-top:0">Chọn Nhóm phòng thi từ file PDF (${groups.length} nhóm)</h3>
+    <p style="font-size:13px;color:#475569">Tích chọn các nhóm thuộc Hội đồng <strong>${esc(council.name)}</strong>:</p>
+    <div style="display:flex;flex-direction:column;gap:6px;max-height:340px;overflow-y:auto">
+      ${groups
+        .map(
+          (g, idx) => `
+          <label style="display:flex;align-items:center;justify-content:space-between;border:1px solid #e2e8f0;padding:8px 10px;border-radius:8px;cursor:pointer">
+            <span><input type="checkbox" class="pdf-grp-chk" value="${idx}" /> <strong>Nhóm ${esc(g.group)}</strong> (Khối ${esc(g.grade)})</span>
+            <span class="badge badge-blue">${g.rooms.length} phòng · ${g.totalStudents} HS</span>
+          </label>
+        `
+        )
+        .join('')}
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
+      <button class="btn btn-outline" id="m-cancel">Huỷ</button>
+      <button class="btn btn-primary" id="m-apply">Nhập các nhóm đã chọn</button>
+    </div>
+  `,
+    (box, close) => {
+      box.querySelector('#m-cancel').onclick = close;
+      box.querySelector('#m-apply').onclick = () => {
+        const chosenRooms = [];
+        box.querySelectorAll('.pdf-grp-chk').forEach((c) => {
+          if (!c.checked) return;
+          groups[Number(c.value)].rooms.forEach((rm) => chosenRooms.push({ ...rm, id: nextId('rm') }));
+        });
+        if (chosenRooms.length === 0) {
+          toast('Vui lòng chọn ít nhất 1 nhóm.', 'warn');
+          return;
+        }
+        applyNewRooms(council, chosenRooms);
+        close();
+        render();
+        toast(`Đã nhập ${chosenRooms.length} phòng thi từ file PDF.`);
+      };
+    }
+  );
+}
+
+function openSessionRoomPickerModal(council, sess) {
+  const curSet = new Set(getSessionActiveRooms(council, sess).map((r) => r.id));
+  openModal(
+    `
+    <h3 style="margin-top:0">Phòng thi áp dụng cho buổi: ${esc(sess.subject)}</h3>
+    <div style="display:flex;gap:8px;margin-bottom:8px">
+      <button class="btn btn-xs btn-outline" id="m-all">Chọn tất cả</button>
+      <button class="btn btn-xs btn-outline" id="m-none">Bỏ chọn hết</button>
+    </div>
+    <div class="room-chip-grid">
+      ${council.rooms
+        .map(
+          (r) => `
+          <label class="room-chip">
+            <input type="checkbox" class="s-rm-chk" value="${r.id}" ${curSet.has(r.id) ? 'checked' : ''} />
+            <span>${esc(r.name)} (${r.studentCount})</span>
+          </label>
+        `
+        )
+        .join('')}
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
+      <button class="btn btn-outline" id="m-cancel">Đóng</button>
+      <button class="btn btn-primary" id="m-save">Lưu</button>
+    </div>
+  `,
+    (box, close) => {
+      box.querySelector('#m-all').onclick = () =>
+        box.querySelectorAll('.s-rm-chk').forEach((c) => (c.checked = true));
+      box.querySelector('#m-none').onclick = () =>
+        box.querySelectorAll('.s-rm-chk').forEach((c) => (c.checked = false));
+      box.querySelector('#m-cancel').onclick = close;
+      box.querySelector('#m-save').onclick = () => {
+        const ids = Array.from(box.querySelectorAll('.s-rm-chk'))
+          .filter((c) => c.checked)
+          .map((c) => c.value);
+        if (ids.length === 0) {
+          toast('Mỗi buổi thi cần ít nhất 1 phòng.', 'warn');
+          return;
+        }
+        sess.roomIds = ids;
+        council.schedule = null;
+        close();
+        render();
+      };
+    }
+  );
+}
+
+// ============================================================================
+// STEP 3: LỊCH TRỰC (x / VP / GS / NGHỈ)
+// ============================================================================
+function renderStep3(main, council) {
+  const sessions = council.sessions;
+  const teachers = council.teachers;
+  const dutyMatrix = council.dutyMatrix || {};
+
+  const summaryHtml = sessions
+    .map((s) => {
+      const rCnt = getSessionActiveRooms(council, s).length;
+      let xCnt = 0;
+      let vpCnt = 0;
+      let gsCnt = 0;
+      teachers.forEach((t) => {
+        const mk = dutyMatrix[t.id]?.[s.id] || '';
+        if (mk === 'x') xCnt++;
+        else if (mk === 'VP') vpCnt++;
+        else if (mk === 'GS') gsCnt++;
+      });
+      const statusCls = xCnt < rCnt ? 'err' : xCnt < 2 * rCnt ? 'warn' : 'ok';
+      const note =
+        xCnt < rCnt
+          ? `Thiếu ${rCnt - xCnt} GT cho GT1!`
+          : xCnt < 2 * rCnt
+          ? `${rCnt} GT1 + ${xCnt - rCnt} GT2 (luân phiên)`
+          : `${rCnt} GT1 + ${rCnt} GT2 + ${xCnt - 2 * rCnt} GT3`;
+      return `<div class="kpi-card ${statusCls}">
+        <div class="kpi-label">${esc(s.code)}: ${esc(s.subject)} (${esc(s.date)})</div>
+        <div class="kpi-val">${xCnt} GT <span style="font-size:13px;font-weight:500">/ ${rCnt} phòng</span></div>
+        <div class="kpi-sub">${note} · VP: ${vpCnt} · GS: ${gsCnt}</div>
+      </div>`;
+    })
+    .join('');
+
+  main.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Lịch trực Giám thị theo từng buổi (Bấm vào ô để đổi: x → VP → GS → Nghỉ)</h2>
+          <p class="card-desc"><code>x</code> = Tham gia coi thi phòng thi · <code>VP</code> = Trực văn phòng · <code>GS</code> = Giám sát hội đồng · <code>—</code> = Không coi buổi này.</p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-sm btn-outline" id="btn-all-x">Đặt tất cả = x</button>
+          <button class="btn btn-sm btn-outline" id="btn-hv-vp">Đặt Học vụ = VP</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid">${summaryHtml}</div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th class="c" style="width:45px">TT</th>
+              <th>HỌ VÀ TÊN</th>
+              <th>MÔN</th>
+              ${sessions
+                .map(
+                  (s) =>
+                    `<th class="c">${esc(s.subject)}<div style="font-weight:400;font-size:11px;color:#475569">${esc(s.weekday)} ${esc(s.date)}</div></th>`
+                )
+                .join('')}
+              <th class="c">Cả hàng</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${teachers
+              .map(
+                (t, idx) => `
+                <tr>
+                  <td class="c">${idx + 1}</td>
+                  <td>
+                    <strong>${esc(formatFullName(t.ho, t.ten))}</strong>
+                    ${t.healthLimited ? ' <span class="badge badge-danger">❤️ Yếu</span>' : ''}
+                  </td>
+                  <td>${esc(t.subject)}</td>
+                  ${sessions
+                    .map((s) => {
+                      const mk = dutyMatrix[t.id]?.[s.id] || '';
+                      const cls =
+                        mk === 'x'
+                          ? 'duty-x'
+                          : mk === 'VP'
+                          ? 'duty-VP'
+                          : mk === 'GS'
+                          ? 'duty-GS'
+                          : 'duty-empty';
+                      return `<td class="c">
+                        <button class="duty-btn ${cls}" data-tid="${t.id}" data-sid="${s.id}">${mk || '—'}</button>
+                      </td>`;
+                    })
+                    .join('')}
+                  <td class="c">
+                    <button class="btn btn-xs btn-outline btn-row-cycle" data-tid="${t.id}" title="Áp dụng chu kỳ cho cả hàng">↻ Hàng</button>
+                  </td>
+                </tr>
+              `
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="step-footer">
+      <button class="btn btn-outline" id="btn-prev-3">← Bước 2: Phòng &amp; Buổi thi</button>
+      <button class="btn btn-primary" id="btn-next-3">Tiếp theo: Xếp Giám thị Tự động →</button>
+    </div>
+  `;
+
+  const cycleOrder = ['x', 'VP', 'GS', ''];
+  main.querySelectorAll('.duty-btn').forEach((btn) => {
+    btn.onclick = () => {
+      const { tid, sid } = btn.dataset;
+      if (!council.dutyMatrix[tid]) council.dutyMatrix[tid] = {};
+      const cur = council.dutyMatrix[tid][sid] || '';
+      const nxt = cycleOrder[(cycleOrder.indexOf(cur) + 1) % cycleOrder.length];
+      council.dutyMatrix[tid][sid] = nxt;
+      council.schedule = null;
+      render();
+    };
+  });
+
+  main.querySelectorAll('.btn-row-cycle').forEach((btn) => {
+    btn.onclick = () => {
+      const tid = btn.dataset.tid;
+      if (!council.dutyMatrix[tid]) council.dutyMatrix[tid] = {};
+      const first = council.dutyMatrix[tid][sessions[0]?.id] || '';
+      const nxt = cycleOrder[(cycleOrder.indexOf(first) + 1) % cycleOrder.length];
+      sessions.forEach((s) => {
+        council.dutyMatrix[tid][s.id] = nxt;
+      });
+      council.schedule = null;
+      render();
+    };
+  });
+
+  document.getElementById('btn-all-x').onclick = () => {
+    teachers.forEach((t) => {
+      if (!council.dutyMatrix[t.id]) council.dutyMatrix[t.id] = {};
+      sessions.forEach((s) => (council.dutyMatrix[t.id][s.id] = 'x'));
+    });
+    council.schedule = null;
+    render();
+    toast('Đã đặt tất cả giáo viên tham gia coi thi (x).');
+  };
+
+  document.getElementById('btn-hv-vp').onclick = () => {
+    teachers.forEach((t) => {
+      if (stripAccentsUpper(t.subject).includes('HỌC VỤ') || stripAccentsUpper(t.subject).includes('HOC VU')) {
+        if (!council.dutyMatrix[t.id]) council.dutyMatrix[t.id] = {};
+        sessions.forEach((s) => (council.dutyMatrix[t.id][s.id] = 'VP'));
+      }
+    });
+    council.schedule = null;
+    render();
+    toast('Đã đặt cán bộ Học vụ trực VP.');
+  };
+
+  document.getElementById('btn-prev-3').onclick = () => {
+    currentStep = 2;
+    render();
+  };
+  document.getElementById('btn-next-3').onclick = () => {
+    currentStep = 4;
+    if (!council.schedule) {
+      runAutoSchedule(council, false);
+    } else {
+      render();
+    }
+  };
+}
+
+// ============================================================================
+// STEP 4: XẾP GIÁM THỊ TỰ ĐỘNG & ĐIỀU CHỈNH THỦ CÔNG
+// ============================================================================
+function runAutoSchedule(council, freshSeed = false) {
+  if (freshSeed) seedCounter += 97;
+  const res = scheduleCouncil(council, {
+    rules: state.rules,
+    seed: seedCounter,
+    restarts: 8,
+  });
+  council.schedule = res.schedule;
+  swapSelection = null;
+  render();
+  if (res.audit.hasCritical) {
+    toast('Đã xếp xong, vui lòng xem cảnh báo trên bảng kiểm tra chất lượng.', 'warn');
+  } else {
+    toast('Đã xếp Giám thị tối ưu — 0 trùng phòng, 0 trùng cặp, cân bằng vai trò!', 'ok');
+  }
+}
+
+function renderStep4(main, council) {
+  const schedule = council.schedule;
+  const audit = schedule ? auditSchedule(council, schedule, state.rules) : null;
+  const tMap = new Map(council.teachers.map((t) => [t.id, t]));
+  const sess =
+    council.sessions.find((s) => s.id === activeSessionTabId) || council.sessions[0];
+
+  const ruleDefs = [
+    ['noRoomRepeat', 'Không lặp lại phòng thi đã coi ở buổi khác'],
+    ['noPairRepeat', 'Không xếp 2 giám thị coi chung cặp lặp lại'],
+    ['avoidOwnSubject', 'Tránh xếp GV coi trùng môn mình dạy (ưu tiên đẩy sang GT2 nếu thiếu người)'],
+    ['avoidSameSubjectPair', 'Tránh xếp 2 giám thị cùng môn dạy vào chung 1 phòng'],
+    ['balanceRoles', 'Cân bằng luân phiên GT1 / GT2 / GT3 công bằng giữa các buổi'],
+    ['respectWeakHealth', 'Ưu tiên giữ GV sức khoẻ yếu ở đúng phòng được chọn'],
+  ];
+
+  let auditHtml = '';
+  if (audit) {
+    const kpi = (label, val, sub, isOk) => `
+      <div class="kpi-card ${isOk ? 'ok' : 'warn'}">
+        <div class="kpi-label">${label}</div>
+        <div class="kpi-val">${val}</div>
+        <div class="kpi-sub">${sub}</div>
+      </div>
+    `;
+    auditHtml = `
+      <div class="kpi-grid">
+        ${kpi('Trùng phòng giữa các buổi', audit.roomRepeats.length, audit.roomRepeats.length === 0 ? 'Đạt chuẩn 100%' : 'Cần kiểm tra lại', audit.roomRepeats.length === 0)}
+        ${kpi('Trùng cặp GT1–GT2', audit.pairRepeats.length, audit.pairRepeats.length === 0 ? 'Đạt chuẩn 100%' : 'Có cặp gặp lại', audit.pairRepeats.length === 0)}
+        ${kpi('Coi đúng môn dạy', `GT1: ${audit.ownSubjectGT1.length} · GT2: ${audit.ownSubjectGT2.length}`, 'Càng thấp càng tốt', audit.ownSubjectGT1.length === 0)}
+        ${kpi('2 GT cùng môn chung phòng', audit.sameSubjectPairs.length, 'Cùng môn dạy trong 1 phòng', audit.sameSubjectPairs.length === 0)}
+        ${kpi('Chênh lệch lượt GT2', audit.gt2Spread, `Độ lệch max-min (≤ 1 là công bằng)`, audit.gt2Spread <= 1)}
+        ${kpi('GV sức khoẻ yếu sai phòng', audit.weakHealthViolations.length, audit.weakHealthViolations.length === 0 ? 'Đúng phòng ưu tiên' : 'Ngoài danh sách phòng', audit.weakHealthViolations.length === 0)}
+      </div>
+      ${
+        audit.duplicateInSession.length > 0
+          ? `<div class="badge badge-danger" style="padding:8px 12px;margin-bottom:10px;display:block">
+              ⚠️ Cảnh báo trùng người trong cùng buổi: ${audit.duplicateInSession
+                .map((d) => `${formatFullName(tMap.get(d.teacherId)?.ho, tMap.get(d.teacherId)?.ten)} (${d.sessionName}: ${d.places.join(' & ')})`)
+                .join('; ')}
+            </div>`
+          : ''
+      }
+    `;
+  }
+
+  main.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Xếp Giám thị Tự động &amp; Điều chỉnh Thủ công</h2>
+          <p class="card-desc">Bấm <strong>⚡ Xếp Giám thị Tự động</strong> để tạo lịch tối ưu, sau đó có thể 📌 <strong>Ghim</strong>, ⇄ <strong>Đổi chỗ 2 cú nhấp chuột</strong>, hoặc chọn trực tiếp từng ô (nhất là cho GV sức khoẻ yếu).</p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-primary" id="btn-auto-run">⚡ Xếp Giám thị Tự động</button>
+          <button class="btn btn-outline" id="btn-alt-run">🎲 Xếp phương án khác</button>
+        </div>
+      </div>
+
+      <div class="rules-grid">
+        ${ruleDefs
+          .map(
+            ([k, lbl]) => `
+            <label class="rule-item">
+              <input type="checkbox" class="rule-chk" data-rule="${k}" ${state.rules[k] ? 'checked' : ''} />
+              <span>${lbl}</span>
+            </label>
+          `
+          )
+          .join('')}
+      </div>
+
+      ${auditHtml}
+    </div>
+
+    ${
+      !schedule
+        ? `<div class="card" style="text-align:center;padding:36px">
+            <p style="font-size:15px;color:#475569">Chưa có bảng phân công. Nhấn nút <strong>⚡ Xếp Giám thị Tự động</strong> ở trên để bắt đầu.</p>
+          </div>`
+        : `
+          <div class="card">
+            <div class="card-header">
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button class="btn btn-sm ${scheduleSubTab === 'rooms' ? 'btn-primary' : 'btn-outline'}" id="subtab-rooms">🏫 Phân công theo Buổi &amp; Phòng</button>
+                <button class="btn btn-sm ${scheduleSubTab === 'teachers' ? 'btn-primary' : 'btn-outline'}" id="subtab-teachers">👩‍🏫 Tổng hợp theo Giáo viên</button>
+              </div>
+              ${
+                swapSelection
+                  ? `<span class="badge badge-blue">⇄ Đang chọn đổi chỗ — bấm nút ⇄ ở ô thứ 2 để hoán đổi (hoặc bấm lại để huỷ)</span>`
+                  : ''
+              }
+            </div>
+
+            ${
+              scheduleSubTab === 'rooms'
+                ? renderScheduleRoomsTab(council, sess, schedule, audit, tMap)
+                : renderScheduleTeachersTab(council, audit)
+            }
+          </div>
+        `
+    }
+
+    <div class="step-footer">
+      <button class="btn btn-outline" id="btn-prev-4">← Bước 3: Lịch trực</button>
+      <button class="btn btn-primary" id="btn-next-4">Tiếp theo: Xem trước &amp; Xuất 4 File →</button>
+    </div>
+  `;
+
+  main.querySelectorAll('.rule-chk').forEach((chk) => {
+    chk.onchange = () => {
+      state.rules[chk.dataset.rule] = chk.checked;
+      saveState();
+    };
+  });
+
+  document.getElementById('btn-auto-run').onclick = () => runAutoSchedule(council, false);
+  document.getElementById('btn-alt-run').onclick = () => runAutoSchedule(council, true);
+
+  if (schedule) {
+    document.getElementById('subtab-rooms').onclick = () => {
+      scheduleSubTab = 'rooms';
+      render();
+    };
+    document.getElementById('subtab-teachers').onclick = () => {
+      scheduleSubTab = 'teachers';
+      render();
+    };
+
+    main.querySelectorAll('.sess-tab-btn').forEach((b) => {
+      b.onclick = () => {
+        activeSessionTabId = b.dataset.sid;
+        swapSelection = null;
+        render();
+      };
+    });
+
+    // Pin toggles
+    main.querySelectorAll('.btn-pin-slot').forEach((btn) => {
+      btn.onclick = () => {
+        const { sid, rid, role } = btn.dataset;
+        const curVal = schedule.sessions[sid]?.rooms?.[rid]?.[role];
+        if (!council.pins[sid]) council.pins[sid] = {};
+        if (!council.pins[sid][rid]) council.pins[sid][rid] = {};
+        if (council.pins[sid][rid][role]) {
+          delete council.pins[sid][rid][role];
+        } else if (curVal) {
+          council.pins[sid][rid][role] = curVal;
+        }
+        render();
+      };
+    });
+
+    // 2-click swap
+    main.querySelectorAll('.btn-swap-slot').forEach((btn) => {
+      btn.onclick = () => {
+        const { sid, rid, role } = btn.dataset;
+        if (!swapSelection || swapSelection.sessionId !== sid) {
+          swapSelection = { sessionId: sid, roomId: rid, role };
+          render();
+          return;
+        }
+        if (swapSelection.roomId === rid && swapSelection.role === role) {
+          swapSelection = null;
+          render();
+          return;
+        }
+        const rA = schedule.sessions[sid].rooms[swapSelection.roomId];
+        const rB = schedule.sessions[sid].rooms[rid];
+        const tmp = rA[swapSelection.role] || null;
+        rA[swapSelection.role] = rB[role] || null;
+        rB[role] = tmp;
+        swapSelection = null;
+        render();
+        toast('Đã hoán đổi vị trí hai giám thị và kiểm tra lại xung đột.');
+      };
+    });
+
+    // Direct inline dropdown edit
+    main.querySelectorAll('.slot-select').forEach((sel) => {
+      sel.onchange = () => {
+        const { sid, rid, role } = sel.dataset;
+        const newTid = sel.value || null;
+        if (!schedule.sessions[sid].rooms[rid]) {
+          schedule.sessions[sid].rooms[rid] = { gt1: null, gt2: null };
+        }
+        schedule.sessions[sid].rooms[rid][role] = newTid;
+        render();
+      };
+    });
+  }
+
+  document.getElementById('btn-prev-4').onclick = () => {
+    currentStep = 3;
+    render();
+  };
+  document.getElementById('btn-next-4').onclick = () => {
+    currentStep = 5;
+    render();
+  };
+}
+
+function renderScheduleRoomsTab(council, sess, schedule, audit, tMap) {
+  const rooms = getSessionActiveRooms(council, sess);
+  const sessAssign = schedule.sessions[sess.id] || { rooms: {}, gt3: [] };
+  const activePool = council.teachers.filter(
+    (t) => (council.dutyMatrix[t.id]?.[sess.id] || '') === 'x'
+  );
+  const vpList = council.teachers.filter(
+    (t) => (council.dutyMatrix[t.id]?.[sess.id] || '') === 'VP'
+  );
+  const gsList = council.teachers.filter(
+    (t) => (council.dutyMatrix[t.id]?.[sess.id] || '') === 'GS'
+  );
+  const gt3List = (sessAssign.gt3 || []).map((id) => tMap.get(id)).filter(Boolean);
+
+  const dupSet = new Set(
+    audit.duplicateInSession
+      .filter((d) => d.sessionId === sess.id)
+      .map((d) => d.teacherId)
+  );
+  const weakSet = new Set(
+    audit.weakHealthViolations
+      .filter((w) => w.sessionId === sess.id)
+      .map((w) => `${w.roomId}|${w.teacherId}`)
+  );
+  const repeatRoomSet = new Set(
+    audit.roomRepeats
+      .filter((r) => r.sessions.includes(sess.id))
+      .map((r) => `${r.roomId}|${r.teacherId}`)
+  );
+
+  const renderSlotCell = (rm, role) => {
+    const curId = sessAssign.rooms?.[rm.id]?.[role] || '';
+    const isPinned = Boolean(council.pins?.[sess.id]?.[rm.id]?.[role]);
+    const isSwapSrc =
+      swapSelection &&
+      swapSelection.sessionId === sess.id &&
+      swapSelection.roomId === rm.id &&
+      swapSelection.role === role;
+    const isConflict =
+      curId &&
+      (dupSet.has(curId) ||
+        weakSet.has(`${rm.id}|${curId}`) ||
+        repeatRoomSet.has(`${rm.id}|${curId}`));
+
+    return `
+      <div class="slot-box ${isSwapSrc ? 'selected-swap' : ''} ${isPinned ? 'pinned' : ''} ${isConflict ? 'conflict' : ''}">
+        <select class="slot-select" data-sid="${sess.id}" data-rid="${rm.id}" data-role="${role}">
+          <option value="">— Trống —</option>
+          ${activePool
+            .map(
+              (t) =>
+                `<option value="${t.id}" ${t.id === curId ? 'selected' : ''}>${t.healthLimited ? '❤️ ' : ''}${esc(formatFullName(t.ho, t.ten))} (${esc(t.subject)})</option>`
+            )
+            .join('')}
+        </select>
+        <button class="icon-btn btn-pin-slot ${isPinned ? 'active' : ''}" data-sid="${sess.id}" data-rid="${rm.id}" data-role="${role}" title="Ghim cố định trước khi xếp lại">📌</button>
+        <button class="icon-btn btn-swap-slot" data-sid="${sess.id}" data-rid="${rm.id}" data-role="${role}" title="Đổi chỗ (bấm 2 ô để hoán đổi)">⇄</button>
+      </div>
+    `;
+  };
+
+  return `
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+      ${council.sessions
+        .map(
+          (s) =>
+            `<button class="btn btn-sm ${s.id === sess.id ? 'btn-primary' : 'btn-outline'} sess-tab-btn" data-sid="${s.id}">
+              ${esc(s.code)}: ${esc(s.subject)} (${esc(s.date)})
+            </button>`
+        )
+        .join('')}
+    </div>
+
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th class="c" style="width:45px">TT</th>
+            <th style="width:110px">PHÒNG THI</th>
+            <th>GIÁM THỊ 1 (Nhận đề)</th>
+            <th>GIÁM THỊ 2</th>
+            <th class="c" style="width:110px">TRẠNG THÁI</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rooms
+            .map((rm, idx) => {
+              const cell = sessAssign.rooms?.[rm.id] || {};
+              const t1 = cell.gt1 ? tMap.get(cell.gt1) : null;
+              const t2 = cell.gt2 ? tMap.get(cell.gt2) : null;
+              const tags = [];
+              if (rm.zone === 'Tầng trệt') tags.push('<span class="badge badge-green">Tầng trệt</span>');
+              if (t1 && t1.healthLimited) tags.push('<span class="badge badge-danger">❤️ GT1 yếu</span>');
+              if (t2 && t2.healthLimited) tags.push('<span class="badge badge-danger">❤️ GT2 yếu</span>');
+              if (t1 && t2 && t1.subject === t2.subject) tags.push('<span class="badge badge-warn">Cùng môn</span>');
+              return `<tr>
+                <td class="c">${idx + 1}</td>
+                <td><strong>${esc(rm.name)}</strong> <span style="color:#64748b;font-size:11.5px">(${rm.studentCount} HS)</span></td>
+                <td>${renderSlotCell(rm, 'gt1')}</td>
+                <td>${renderSlotCell(rm, 'gt2')}</td>
+                <td class="c">${tags.join(' ') || '<span class="badge badge-gray">OK</span>'}</td>
+              </tr>`;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    </div>
+
+    <div style="margin-top:10px;display:flex;gap:12px;flex-wrap:wrap;font-size:12.5px">
+      ${gsList.length ? `<span class="badge badge-purple">Giám sát: ${gsList.map((t) => esc(formatFullName(t.ho, t.ten))).join(', ')}</span>` : ''}
+      ${vpList.length ? `<span class="badge badge-warn">Văn phòng (VP): ${vpList.map((t) => esc(formatFullName(t.ho, t.ten))).join(', ')}</span>` : ''}
+      ${gt3List.length ? `<span class="badge badge-blue">GT3 / Hành lang (${gt3List.length}): ${gt3List.map((t) => esc(formatFullName(t.ho, t.ten))).join(', ')}</span>` : ''}
+    </div>
+  `;
+}
+
+function renderScheduleTeachersTab(council, audit) {
+  return `
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th class="c" style="width:44px">TT</th>
+            <th>GIÁO VIÊN</th>
+            <th>MÔN</th>
+            ${council.sessions.map((s) => `<th class="c">${esc(s.subject)}</th>`).join('')}
+            <th class="c">GT1</th>
+            <th class="c">GT2</th>
+            <th class="c">GT3/VP/GS</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${council.teachers
+            .map((t, idx) => {
+              const st = audit.teacherStats[t.id] || {};
+              return `<tr>
+                <td class="c">${idx + 1}</td>
+                <td>
+                  <strong>${esc(formatFullName(t.ho, t.ten))}</strong>
+                  ${t.healthLimited ? ' <span class="badge badge-danger">❤️ Yếu</span>' : ''}
+                </td>
+                <td>${esc(t.subject)}</td>
+                ${council.sessions
+                  .map((s) => {
+                    const info = st.roomsBySession?.[s.id];
+                    if (!info) return '<td class="c" style="color:#94a3b8">—</td>';
+                    if (info.role === 'GT1') {
+                      return `<td class="c"><span class="badge badge-blue">${esc(info.roomName)} (GT1)</span></td>`;
+                    }
+                    if (info.role === 'GT2') {
+                      return `<td class="c"><span class="badge badge-green">${esc(info.roomName)} (GT2)</span></td>`;
+                    }
+                    return `<td class="c"><span class="badge badge-gray">${esc(info.role)}</span></td>`;
+                  })
+                  .join('')}
+                <td class="c"><strong>${st.gt1Count || 0}</strong></td>
+                <td class="c"><strong>${st.gt2Count || 0}</strong></td>
+                <td class="c">${(st.gt3Count || 0) + (st.vpCount || 0) + (st.gsCount || 0)}</td>
+              </tr>`;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+// ============================================================================
+// STEP 5: XEM TRƯỚC & XUẤT 4 BỘ FILE EXCEL + IN / LƯU PDF
+// ============================================================================
+function renderStep5(main, council) {
+  if (!council.schedule) {
+    const res = scheduleCouncil(council, { rules: state.rules, seed: seedCounter, restarts: 8 });
+    council.schedule = res.schedule;
+    saveState();
+  }
+  const schedule = council.schedule;
+  const names = getExportFilenames(council);
+
+  const docs = [
+    {
+      id: 'f1a',
+      title: '1A. DS Giám thị coi thi (Phòng GT1 - GT2)',
+      sub: 'Phân công từng phòng mỗi buổi + Sheet Tổng hợp theo GV (A4 Ngang)',
+      file: names.f1a,
+    },
+    {
+      id: 'f1b',
+      title: '1B. DS Giám thị đính kèm Quyết định (x / VP)',
+      sub: 'Mẫu chuẩn DS GIÁM THỊ COI THI với Quốc hiệu, Quyết định, COUNTIF (A4 Ngang)',
+      file: names.f1b,
+    },
+    {
+      id: 'f2',
+      title: '2. Biên bản Giao nhận Đề thi (GT1 ký nhận)',
+      sub: 'Gồm tên phòng thật, số đề thi, tên GT1 và ô ký nhận (A4 Dọc)',
+      file: names.f2,
+    },
+    {
+      id: 'f3',
+      title: '3. Biên bản Thu bài thi tại phòng Hội đồng',
+      sub: 'Header 3 tầng: Số thí sinh / Số bài thi / Số tờ / Chữ ký GT1 & GT2 (A4 Ngang)',
+      file: names.f3,
+    },
+    {
+      id: 'f4',
+      title: '4. Bảng Điểm danh Thí sinh các phòng thi',
+      sub: 'Cột Ghi tên + Lớp rộng, Vắng, Dự thi và Chữ ký GT1 & GT2 (A4 Ngang)',
+      file: names.f4,
+    },
+  ];
+
+  const previewHtml = renderPreviewHtml(
+    previewDocType,
+    previewSessionFilter,
+    council,
+    schedule,
+    state.appMeta
+  );
+
+  main.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Xuất 5 File Excel chuẩn mẫu in A4 &amp; In trực tiếp / Lưu PDF</h2>
+          <p class="card-desc">Chọn biểu mẫu bên dưới để xem trước trực tiếp, tải riêng từng file <code>.xlsx</code> hoặc tải trọn bộ 5 file <code>.zip</code>.</p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <label style="font-size:12.5px;display:flex;align-items:center;gap:6px">
+            Đề dự phòng/phòng (File 2):
+            <input type="number" id="extra-papers" value="${Number(state.appMeta.extraPapersPerRoom) || 0}" min="0" max="5" style="width:64px" />
+          </label>
+          <button class="btn btn-success" id="btn-dl-zip">📦 Tải trọn bộ 5 file (.zip)</button>
+          <button class="btn btn-primary" id="btn-print-doc">🖨️ In / Lưu PDF mẫu đang xem</button>
+        </div>
+      </div>
+
+      <div class="export-grid">
+        ${docs
+          .map(
+            (d) => `
+            <div class="export-card ${previewDocType === d.id ? 'active' : ''}">
+              <div>
+                <div class="export-card-title">${d.title}</div>
+                <div class="export-card-sub">${d.sub}</div>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button class="btn btn-xs ${previewDocType === d.id ? 'btn-primary' : 'btn-outline'} btn-preview-doc" data-doc="${d.id}">👁️ Xem trước</button>
+                <button class="btn btn-xs btn-success btn-dl-doc" data-doc="${d.id}">⬇ Tải Excel</button>
+              </div>
+            </div>
+          `
+          )
+          .join('')}
+      </div>
+
+      ${
+        previewDocType !== 'f1b'
+          ? `<div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap">
+              <strong>Buổi thi hiển thị khi xem trước / in:</strong>
+              <select id="preview-sess-filter" style="max-width:340px">
+                <option value="ALL" ${previewSessionFilter === 'ALL' ? 'selected' : ''}>Tất cả các buổi (${council.sessions.length} buổi)</option>
+                ${council.sessions
+                  .map(
+                    (s) =>
+                      `<option value="${s.id}" ${previewSessionFilter === s.id ? 'selected' : ''}>${esc(s.code)}: ${esc(s.subject)} (${esc(s.date)})</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>`
+          : ''
+      }
+
+      <div class="preview-viewport">
+        ${previewHtml}
+      </div>
+    </div>
+
+    <div class="step-footer">
+      <button class="btn btn-outline" id="btn-prev-5">← Bước 4: Điều chỉnh phân công</button>
+      <span></span>
+    </div>
+  `;
+
+  document.getElementById('extra-papers').onchange = (e) => {
+    state.appMeta.extraPapersPerRoom = Math.max(0, parseInt(e.target.value, 10) || 0);
+    render();
+  };
+
+  main.querySelectorAll('.btn-preview-doc').forEach((btn) => {
+    btn.onclick = () => {
+      previewDocType = btn.dataset.doc;
+      render();
+    };
+  });
+
+  const sessSel = document.getElementById('preview-sess-filter');
+  if (sessSel) {
+    sessSel.onchange = () => {
+      previewSessionFilter = sessSel.value;
+      render();
+    };
+  }
+
+  const downloadSingleDoc = async (docId) => {
+    try {
+      if (docId === 'f1a') {
+        downloadBlob(await buildFile1A_AssignmentXlsx(council, schedule, state.appMeta), names.f1a);
+      } else if (docId === 'f1b') {
+        downloadBlob(await buildFile1B_DecisionRosterXlsx(council, state.appMeta), names.f1b);
+      } else if (docId === 'f2') {
+        downloadBlob(await buildFile2_ExamPaperReceiptXlsx(council, schedule, state.appMeta), names.f2);
+      } else if (docId === 'f3') {
+        downloadBlob(await buildFile3_PaperCollectionXlsx(council, schedule, state.appMeta), names.f3);
+      } else if (docId === 'f4') {
+        downloadBlob(await buildFile4_AttendanceXlsx(council, schedule, state.appMeta), names.f4);
+      }
+      toast('Đã xuất file Excel thành công!');
+    } catch (err) {
+      console.error(err);
+      toast(err.message || 'Lỗi khi xuất Excel.', 'err');
+    }
+  };
+
+  main.querySelectorAll('.btn-dl-doc').forEach((btn) => {
+    btn.onclick = () => downloadSingleDoc(btn.dataset.doc);
+  });
+
+  document.getElementById('btn-dl-zip').onclick = async () => {
+    try {
+      const zipBytes = await buildAllFilesZip(council, schedule, state.appMeta);
+      downloadBlob(zipBytes, names.zip, 'application/zip');
+      toast('Đã tải trọn bộ 5 file Excel (.zip)!');
+    } catch (err) {
+      console.error(err);
+      toast(err.message || 'Lỗi khi nén bộ file.', 'err');
+    }
+  };
+
+  document.getElementById('btn-print-doc').onclick = () => {
+    const orient = getDocOrientation(previewDocType);
+    const pageStyle = document.getElementById('dynamic-print-page');
+    pageStyle.textContent = `@page { size: A4 ${orient}; margin: 9mm; }`;
+    document.getElementById('print-root').innerHTML = previewHtml;
+    window.print();
+  };
+
+  document.getElementById('btn-prev-5').onclick = () => {
+    currentStep = 4;
+    render();
+  };
+}
+
+// ============================================================================
+// GLOBAL CONTROLS BOOTSTRAP
+// ============================================================================
+function bootstrap() {
+  state = loadState();
+
+  document.querySelectorAll('#stepper .step-btn').forEach((btn) => {
+    btn.onclick = () => {
+      currentStep = Number(btn.dataset.step);
+      render();
+    };
+  });
+
+  document.getElementById('btn-load-demo').onclick = () => {
+    const demo = createSyntheticDemoState();
+    demo.rules = { ...DEFAULT_RULES };
+    state = demo;
+    currentStep = 1;
+    activeSessionTabId = null;
+    swapSelection = null;
+    render();
+    toast('Đã tải dữ liệu mẫu tổng hợp (60 giáo viên, 45 phòng, 4 buổi).');
+  };
+
+  document.getElementById('btn-save-json').onclick = () => {
+    const json = JSON.stringify(state, null, 2);
+    downloadBlob(new TextEncoder().encode(json), 'Du_An_Xep_Giam_Thi.json', 'application/json');
+    toast('Đã lưu toàn bộ dự án ra file .json.');
+  };
+
+  document.getElementById('input-load-json').onchange = async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    try {
+      const txt = await f.text();
+      const parsed = JSON.parse(txt);
+      if (!parsed || !Array.isArray(parsed.councils) || parsed.councils.length === 0) {
+        throw new Error('File JSON không đúng định dạng dự án.');
+      }
+      state = parsed;
+      if (!state.rules) state.rules = { ...DEFAULT_RULES };
+      currentStep = 1;
+      activeSessionTabId = null;
+      render();
+      toast('Đã khôi phục dự án từ file JSON.');
+    } catch (err) {
+      toast(err.message || 'Không đọc được file JSON.', 'err');
+    }
+  };
+
+  document.getElementById('btn-reset-all').onclick = () => {
+    state = createInitialEmptyState();
+    currentStep = 1;
+    activeSessionTabId = null;
+    swapSelection = null;
+    render();
+    toast('Đã làm mới toàn bộ dữ liệu trống.');
+  };
+
+  document.getElementById('btn-add-council').onclick = () => {
+    const newC = createEmptyCouncil(`Hội đồng ${state.councils.length + 1}`);
+    state.councils.push(newC);
+    state.activeCouncilId = newC.id;
+    activeSessionTabId = null;
+    render();
+  };
+
+  document.getElementById('btn-dup-council').onclick = () => {
+    const cur = getActiveCouncil();
+    const copy = JSON.parse(JSON.stringify(cur));
+    copy.id = nextId('hd');
+    copy.name = `${cur.name} (Bản sao)`;
+    copy.schedule = null;
+    state.councils.push(copy);
+    state.activeCouncilId = copy.id;
+    activeSessionTabId = null;
+    render();
+  };
+
+  document.getElementById('btn-del-council').onclick = () => {
+    if (state.councils.length <= 1) {
+      toast('Phải giữ lại ít nhất 1 Hội đồng thi.', 'warn');
+      return;
+    }
+    state.councils = state.councils.filter((c) => c.id !== state.activeCouncilId);
+    state.activeCouncilId = state.councils[0].id;
+    activeSessionTabId = null;
+    render();
+  };
+
+  document.getElementById('modal-backdrop').onclick = (e) => {
+    if (e.target.id === 'modal-backdrop') closeModal();
+  };
+
+  render();
+}
+
+bootstrap();

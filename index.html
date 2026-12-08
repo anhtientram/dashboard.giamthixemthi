@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Xếp Giám Thị Coi Thi — TT.GDNN-GDTX Quận 12</title>
+  <link rel="stylesheet" href="css/styles.css" />
+  <style id="dynamic-print-page">@page { size: A4 landscape; margin: 10mm; }</style>
+</head>
+<body>
+  <div id="app-shell">
+    <!-- Top Header -->
+    <header class="topbar no-print">
+      <div class="topbar-left">
+        <div class="brand-icon">📋</div>
+        <div>
+          <h1 class="brand-title">Xếp Giám Thị Coi Thi</h1>
+          <div class="brand-sub">Công cụ xếp lịch tự động &amp; xuất đủ 4 bộ biểu mẫu kiểm tra</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btn-load-demo" class="btn btn-soft" title="Tải dữ liệu mẫu tổng hợp (45 phòng, 60 GV)">
+          ✨ Dữ liệu mẫu
+        </button>
+        <button id="btn-save-json" class="btn btn-soft" title="Lưu toàn bộ dự án ra file .json để chuyển máy hoặc sao lưu">
+          💾 Lưu dự án
+        </button>
+        <label class="btn btn-soft file-btn" title="Mở lại file dự án .json đã lưu">
+          📂 Mở dự án
+          <input type="file" id="input-load-json" accept=".json" hidden />
+        </label>
+        <button id="btn-reset-all" class="btn btn-ghost-danger" title="Xoá dữ liệu hiện tại">
+          🗑️ Làm mới
+        </button>
+      </div>
+    </header>
+
+    <!-- Council Switcher Bar -->
+    <section class="council-bar no-print">
+      <div class="council-tabs" id="council-tabs"></div>
+      <div class="council-bar-actions">
+        <button id="btn-add-council" class="btn btn-sm btn-outline">+ Thêm Hội đồng</button>
+        <button id="btn-dup-council" class="btn btn-sm btn-outline" title="Nhân bản hội đồng đang chọn">⧉ Nhân bản</button>
+        <button id="btn-del-council" class="btn btn-sm btn-ghost-danger" title="Xoá hội đồng đang chọn">✕ Xoá HĐ</button>
+      </div>
+    </section>
+
+    <!-- 5-Step Stepper -->
+    <nav class="stepper no-print" id="stepper">
+      <button class="step-btn active" data-step="1">
+        <span class="step-num">1</span>
+        <span class="step-label">Thông tin &amp; Giáo viên</span>
+      </button>
+      <button class="step-btn" data-step="2">
+        <span class="step-num">2</span>
+        <span class="step-label">Phòng thi &amp; Buổi thi</span>
+      </button>
+      <button class="step-btn" data-step="3">
+        <span class="step-num">3</span>
+        <span class="step-label">Lịch trực (x / VP / GS)</span>
+      </button>
+      <button class="step-btn" data-step="4">
+        <span class="step-num">4</span>
+        <span class="step-label">Xếp Giám thị &amp; Điều chỉnh</span>
+      </button>
+      <button class="step-btn" data-step="5">
+        <span class="step-num">5</span>
+        <span class="step-label">Xem trước &amp; Xuất 4 File</span>
+      </button>
+    </nav>
+
+    <!-- Main Step Content -->
+    <main class="main-content" id="main-content"></main>
+
+    <!-- Modal Host -->
+    <div id="modal-backdrop" class="modal-backdrop hidden no-print">
+      <div class="modal-box" id="modal-box"></div>
+    </div>
+
+    <!-- Toast Notification -->
+    <div id="toast-container" class="toast-container no-print"></div>
+  </div>
+
+  <!-- Dedicated Print Root (visible only during window.print) -->
+  <div id="print-root" class="print-only"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
