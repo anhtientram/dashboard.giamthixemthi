@@ -16,3 +16,6 @@ __pycache__/
 *.pyc
 *.pyo
 *.sql.bak
+.venv/
+venv/
+wasix-packages/

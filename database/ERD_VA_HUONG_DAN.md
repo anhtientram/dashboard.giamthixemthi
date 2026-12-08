@@ -122,15 +122,22 @@ python3 server.py
 - Mở `http://127.0.0.1:8765`.
 - Dữ liệu lưu tại `data/giam_thi.db` (tự động tạo schema 12 bảng và tự di chuyển dữ liệu cũ từ `localStorage` sang nếu DB còn trống).
 
-## 3. Triển khai lên Wasmer Edge kèm MySQL
-`app.yaml` đã cấu hình sẵn:
-```yaml
-capabilities:
-  database:
-    engine: mysql
-```
-Khi chạy `wasmer deploy`, Wasmer tự cấp phát MySQL và bơm `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USERNAME`, `DB_PASSWORD` vào `server.py`. Nếu đặt thêm `SYNC_TOKEN=<mật_khẩu_mạnh>` trên Wasmer Dashboard, endpoint đồng bộ sẽ được bảo vệ bằng header `X-Sync-Token`.
+## 3. Triển khai lên Wasmer Edge (Anybuild) kèm SQLite / MySQL / TiDB Cloud
+Dự án được cấu hình theo chuẩn Wasmer Edge Anybuild giống `APP-SINH HỌC 12`:
+- Entrypoint: `main.py` (gọi `server.main()`).
+- Thư viện: `requirements.txt` (`PyMySQL>=1.1.0`).
+- `app.yaml` bật volume bền vững `/data` và đặt `enableDatabase: false` để chủ động kết nối **TiDB Cloud** hoặc **MySQL** ngoài (nếu không khai báo `DB_HOST`, ứng dụng tự dùng SQLite tại `/data/giam_thi.db`).
 
-## 4. Đồng bộ 2 chiều SQLite ↔ MySQL
-1. **Đồng bộ trực tiếp (`dual` mode)**: Khi biến môi trường có `DB_HOST` (hoặc đặt `DB_MODE=dual`), ứng dụng ghi đồng thời sang MySQL + SQLite và có thể đồng bộ 2 chiều trực tiếp qua nút bấm trong Bước 7 hoặc CLI `python3 db/sync.py --direction bidirectional`.
-2. **Đồng bộ từ máy trường (SQLite) tới Wasmer Edge (MySQL)**: Vào **Bước 7 → Quản trị Cơ sở dữ liệu**, dán URL Wasmer (ví dụ `https://your-app.wasmer.app`) và `SYNC_TOKEN`, sau đó chọn **Đẩy lên Wasmer**, **Kéo về máy**, hoặc **Đồng bộ 2 chiều** (so khớp từng dòng theo `updated_at`, bản mới hơn thắng).
+Để kết nối **TiDB Cloud** (hoặc MySQL) trên Wasmer Edge, thêm các biến môi trường sau trong Wasmer Dashboard (Environment Variables / Secrets):
+- `DB_HOST`: ví dụ `gateway01.ap-southeast-1.prod.aws.tidbcloud.com`
+- `DB_PORT`: `4000` (với TiDB Cloud) hoặc `3306` (với MySQL thường)
+- `DB_NAME`: tên database (ví dụ `test` hoặc `xep_giam_thi`)
+- `DB_USERNAME`: tài khoản DB (hỗ trợ cả `DB_USER`)
+- `DB_PASSWORD`: mật khẩu DB
+- `DB_SSL`: `auto` (mặc định — tự động bật TLS khi kết nối host từ xa như TiDB Cloud, tự tắt với `localhost`/`127.0.0.1`)
+- `SYNC_TOKEN` (tùy chọn): mã bảo vệ endpoint đồng bộ qua header `X-Sync-Token`
+
+## 4. Đồng bộ 2 chiều SQLite ↔ MySQL / TiDB Cloud
+1. **Chế độ tự động (`auto`)**: Có `DB_HOST` + `DB_NAME` + `DB_USERNAME` thì dùng MySQL/TiDB Cloud với connection pool `PyMySQL` và tự tạo 12 bảng (bỏ qua các bảng đã tồn tại để tránh nghẽn MDL khi cold-start); ngược lại dùng SQLite cục bộ.
+2. **Đồng bộ trực tiếp (`dual` mode)**: Đặt `DB_MODE=dual` cùng các biến `DB_*` để ghi đồng thời sang MySQL/TiDB + SQLite và đồng bộ 2 chiều qua Bước 7 hoặc CLI `python3 db/sync.py --direction bidirectional`.
+3. **Đồng bộ từ máy trường (SQLite) tới Wasmer Edge (MySQL/TiDB)**: Vào **Bước 7 → Quản trị Cơ sở dữ liệu**, dán URL Wasmer (ví dụ `https://your-app.wasmer.app`) và `SYNC_TOKEN`, sau đó chọn **Đẩy lên Wasmer**, **Kéo về máy**, hoặc **Đồng bộ 2 chiều** (so khớp từng dòng theo `updated_at`, bản mới hơn thắng).

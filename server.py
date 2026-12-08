@@ -20,14 +20,25 @@ APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from db.adapters import MySQLAdapter, SQLiteAdapter, create_adapters
+from db.adapters import DatabaseAdapter, MySQLAdapter, SQLiteAdapter, create_adapters
 from db.config import load_db_config
 from db.repository import ExamRepository
 from db.sync import sync_direct, sync_with_remote_wasmer
 
-CONFIG = load_db_config(APP_DIR)
-PRIMARY_DB, SECONDARY_DB, DB_WARNING = create_adapters(CONFIG)
-REPO = ExamRepository(PRIMARY_DB, SECONDARY_DB)
+CONFIG: Dict[str, Any] = {}
+PRIMARY_DB: DatabaseAdapter | None = None
+SECONDARY_DB: DatabaseAdapter | None = None
+DB_WARNING: str | None = None
+REPO: ExamRepository | None = None
+
+
+def init_app(force: bool = False) -> None:
+    global CONFIG, PRIMARY_DB, SECONDARY_DB, DB_WARNING, REPO
+    if REPO is not None and not force:
+        return
+    CONFIG = load_db_config(APP_DIR)
+    PRIMARY_DB, SECONDARY_DB, DB_WARNING = create_adapters(CONFIG)
+    REPO = ExamRepository(PRIMARY_DB, SECONDARY_DB)
 
 BLOCKED_PREFIXES = ("/data", "/db", "/database", "/.git", "/.env")
 BLOCKED_SUFFIXES = (".db", ".db-wal", ".db-shm", ".py", ".pyc", ".sql", ".toml", ".yaml", ".yml", ".env")
@@ -90,6 +101,9 @@ class ExamServerHandler(SimpleHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
+        if REPO is None:
+            init_app()
+        assert REPO is not None and PRIMARY_DB is not None
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
@@ -100,6 +114,8 @@ class ExamServerHandler(SimpleHTTPRequestHandler):
                 {
                     "ok": True,
                     "mode": CONFIG["mode"],
+                    "dbBackend": PRIMARY_DB.dialect,
+                    "dbDescription": PRIMARY_DB.describe(),
                     "warning": DB_WARNING,
                     "hasMysqlEnv": CONFIG["has_mysql_env"],
                     **stats,
@@ -123,7 +139,16 @@ class ExamServerHandler(SimpleHTTPRequestHandler):
             return
 
         if path == "/api/db/stats":
-            self._send_json({"ok": True, "mode": CONFIG["mode"], "warning": DB_WARNING, **REPO.get_stats()})
+            self._send_json(
+                {
+                    "ok": True,
+                    "mode": CONFIG["mode"],
+                    "dbBackend": PRIMARY_DB.dialect,
+                    "dbDescription": PRIMARY_DB.describe(),
+                    "warning": DB_WARNING,
+                    **REPO.get_stats(),
+                }
+            )
             return
 
         if path == "/api/db/dump-sql":
@@ -180,6 +205,9 @@ class ExamServerHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self) -> None:
+        if REPO is None:
+            init_app()
+        assert REPO is not None and PRIMARY_DB is not None
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
@@ -217,7 +245,11 @@ class ExamServerHandler(SimpleHTTPRequestHandler):
                 sqlite_ad = (
                     PRIMARY_DB if isinstance(PRIMARY_DB, SQLiteAdapter)
                     else SECONDARY_DB if isinstance(SECONDARY_DB, SQLiteAdapter)
-                    else SQLiteAdapter(CONFIG["sqlite_path"], CONFIG["schema_dir"])  # type: ignore[arg-type]
+                    else SQLiteAdapter(
+                        CONFIG["sqlite_path"],
+                        CONFIG["schema_dir"],
+                        journal_mode=str(CONFIG.get("sqlite_journal_mode") or ""),
+                    )  # type: ignore[arg-type]
                 )
                 mysql_ad = (
                     PRIMARY_DB if isinstance(PRIMARY_DB, MySQLAdapter)
@@ -272,6 +304,9 @@ class ExamServerHandler(SimpleHTTPRequestHandler):
         self._send_json({"ok": False, "error": f"Không tìm thấy endpoint {path}"}, 404)
 
     def do_DELETE(self) -> None:
+        if REPO is None:
+            init_app()
+        assert REPO is not None
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if path.startswith("/api/teachers/"):
@@ -282,14 +317,22 @@ class ExamServerHandler(SimpleHTTPRequestHandler):
         self._send_json({"ok": False, "error": f"Không tìm thấy endpoint {path}"}, 404)
 
 
-def run_server() -> None:
+def main() -> None:
+    init_app()
+    assert PRIMARY_DB is not None
     host = str(CONFIG.get("host") or "0.0.0.0")
     port = int(CONFIG.get("port") or 8765)
     ThreadingHTTPServer.allow_reuse_address = True
     httpd = ThreadingHTTPServer((host, port), ExamServerHandler)
-    print(f"Smart Invigilator Server listening on http://{host}:{port} (mode={CONFIG['mode']}, primary={PRIMARY_DB.dialect})")
+    print("============================================================")
+    print("  ỨNG DỤNG XẾP GIÁM THỊ COI THI THÔNG MINH")
+    print(f"  Địa chỉ máy chủ: http://{host}:{port}")
+    print(f"  Cơ sở dữ liệu:   {PRIMARY_DB.describe()}")
+    print(f"  Chế độ DB:       {CONFIG['mode']} (primary={PRIMARY_DB.dialect})")
     if DB_WARNING:
-        print(f"Notice: {DB_WARNING}")
+        print(f"  Cảnh báo:        {DB_WARNING}")
+    print("============================================================")
+    sys.stdout.flush()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -298,5 +341,8 @@ def run_server() -> None:
         httpd.server_close()
 
 
+run_server = main
+
+
 if __name__ == "__main__":
-    run_server()
+    main()

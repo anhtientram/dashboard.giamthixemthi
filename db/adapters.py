@@ -1,12 +1,19 @@
 # db/adapters.py
-"""Database adapters providing a unified API over SQLite (local) and MySQL (Wasmer Edge)."""
+"""Database adapters providing a unified API over SQLite (local) and MySQL / TiDB Cloud (Wasmer Edge)."""
 
 from __future__ import annotations
 
+import contextlib
+import os
+import queue
+import re
 import sqlite3
+import ssl
+import sys
 import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 TABLE_COLUMNS: Dict[str, Tuple[str, ...]] = {
     "app_settings": ("key_name", "value_json", "updated_at"),
@@ -151,6 +158,21 @@ SYNC_TABLE_ORDER: Tuple[str, ...] = (
     "activity_logs",
 )
 
+_CREATE_TABLE_RE = re.compile(
+    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?([A-Za-z0-9_]+)`?",
+    re.IGNORECASE,
+)
+
+
+class _NoOpLock:
+    """Không cần khóa tiến trình khi chạy MySQL/TiDB pool để tối đa xử lý song song."""
+
+    def __enter__(self) -> "_NoOpLock":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        return False
+
 
 def _sql_literal(val: Any) -> str:
     if val is None:
@@ -201,12 +223,99 @@ def _split_sql_statements(sql_text: str) -> List[str]:
     return stmts
 
 
+def _translate_qmarks_to_mysql(sql: str, has_params: bool) -> str:
+    """Chuyển placeholder '?' của SQLite sang '%s' của PyMySQL, giữ nguyên '?' trong chuỗi literal."""
+    out: List[str] = []
+    in_single = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    out.append("''")
+                    i += 2
+                    continue
+                in_single = False
+                out.append(ch)
+            elif ch == "%" and has_params:
+                out.append("%%")
+            else:
+                out.append(ch)
+        else:
+            if ch == "'":
+                in_single = True
+                out.append(ch)
+            elif ch == "?":
+                out.append("%s")
+            elif ch == "%" and has_params:
+                out.append("%%")
+            else:
+                out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _should_use_mysql_ssl(host: str, ssl_mode: Any) -> bool:
+    if isinstance(ssl_mode, bool):
+        mode = "true" if ssl_mode else "false"
+    else:
+        mode = str(ssl_mode or "auto").strip().lower()
+    if mode in ("1", "true", "yes", "on", "require", "required"):
+        return True
+    if mode in ("0", "false", "no", "off", "disable", "disabled"):
+        return False
+    return host.strip().lower() not in ("", "localhost", "127.0.0.1", "::1")
+
+
+def _build_mysql_ssl_context(host: str, ssl_mode: Any, ssl_ca: str = "") -> Optional[ssl.SSLContext]:
+    if not _should_use_mysql_ssl(host, ssl_mode):
+        return None
+    ca_path = str(ssl_ca or "").strip()
+    if ca_path and os.path.isfile(ca_path):
+        return ssl.create_default_context(cafile=ca_path)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _is_transient_mysql_error(exc: Exception) -> bool:
+    transient_codes = {1205, 1213, 2003, 2006, 2013, 1040}
+    args = getattr(exc, "args", ())
+    if args and isinstance(args[0], int) and args[0] in transient_codes:
+        return True
+    msg = str(exc).lower()
+    transient_phrases = (
+        "lost connection",
+        "gone away",
+        "timed out",
+        "timeout",
+        "lock wait timeout",
+        "deadlock",
+        "connection reset",
+        "broken pipe",
+        "can't connect",
+        "too many connections",
+    )
+    return any(p in msg for p in transient_phrases)
+
+
+def _extract_create_table_name(stmt: str) -> Optional[str]:
+    m = _CREATE_TABLE_RE.search(stmt)
+    return m.group(1).lower() if m else None
+
+
 class DatabaseAdapter:
     dialect: str = "base"
 
     def __init__(self, schema_dir: Path):
         self.schema_dir = Path(schema_dir)
-        self.lock = threading.RLock()
+        self.lock: Any = threading.RLock()
+
+    def describe(self) -> str:
+        return self.dialect
 
     def init_schema(self) -> None:
         raise NotImplementedError
@@ -315,33 +424,51 @@ class DatabaseAdapter:
         except Exception as exc:
             return False, str(exc)
 
+    def close(self) -> None:
+        pass
+
 
 class SQLiteAdapter(DatabaseAdapter):
     dialect = "sqlite"
 
-    def __init__(self, db_path: Path, schema_dir: Path):
+    def __init__(self, db_path: Path, schema_dir: Path, journal_mode: str = ""):
         super().__init__(schema_dir)
         self.db_path = Path(db_path)
+        self.journal_mode = str(journal_mode or "").strip().upper()
         self._conn: Optional[sqlite3.Connection] = None
         self._connect()
         self.init_schema()
+
+    def describe(self) -> str:
+        return f"SQLite ({self.db_path})"
+
+    def _resolve_journal_mode(self) -> str:
+        if self.journal_mode in ("DELETE", "TRUNCATE", "PERSIST", "MEMORY", "WAL", "OFF"):
+            return self.journal_mode
+        abs_path = os.path.abspath(str(self.db_path))
+        if abs_path.startswith("/data") or abs_path.startswith("/tmp"):
+            return "DELETE"
+        return "WAL"
 
     def _connect(self) -> None:
         try:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=15.0)
         except OSError:
-            # Read-only container fallback (e.g., Wasmer WASI sandbox if data/ isn't writable)
+            # Read-only container fallback (e.g., if data/ isn't writable)
             fallback = Path("/tmp") / self.db_path.name
             conn = sqlite3.connect(str(fallback), check_same_thread=False, timeout=15.0)
             self.db_path = fallback
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 8000;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
         try:
-            conn.execute("PRAGMA journal_mode = DELETE;")
-        except sqlite3.OperationalError:
+            conn.execute(f"PRAGMA journal_mode = {self._resolve_journal_mode()};")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA cache_size = -8000;")
+        except sqlite3.Error:
             pass
-        conn.execute("PRAGMA busy_timeout = 5000;")
         self._conn = conn
 
     def init_schema(self) -> None:
@@ -415,34 +542,52 @@ class MySQLAdapter(DatabaseAdapter):
 
     def __init__(self, mysql_cfg: Dict[str, Any], schema_dir: Path):
         super().__init__(schema_dir)
+        self.lock = _NoOpLock()
         self.cfg = dict(mysql_cfg)
         self._driver_name = ""
-        self._conn: Any = None
-        self._connect()
+        self._pool: "queue.LifoQueue[Any]" = queue.LifoQueue(maxsize=16)
+        self._init_schema_lock = threading.RLock()
+        # Verify initial connection and initialize schema with cold-start retry
         self.init_schema()
 
-    def _connect(self) -> None:
-        ssl_cfg = {"ssl": {}} if self.cfg.get("ssl") else {}
+    def describe(self) -> str:
+        host = str(self.cfg.get("host") or "")
+        port = int(self.cfg.get("port") or 3306)
+        db = str(self.cfg.get("database") or "")
+        ssl_on = _should_use_mysql_ssl(host, self.cfg.get("ssl", "auto"))
+        return f"MySQL/TiDB ({host}:{port}/{db}, ssl={'on' if ssl_on else 'off'})"
+
+    def _open_raw_conn(self) -> Any:
+        host = str(self.cfg["host"])
+        port = int(self.cfg.get("port") or 3306)
+        ssl_mode = self.cfg.get("ssl", "auto")
+        ssl_ca = str(self.cfg.get("ssl_ca") or "")
+        connect_timeout = int(self.cfg.get("connect_timeout") or 15)
+        read_timeout = int(self.cfg.get("read_timeout") or 30)
+        write_timeout = int(self.cfg.get("write_timeout") or 30)
+        ssl_ctx = _build_mysql_ssl_context(host, ssl_mode, ssl_ca)
+
         try:
             import pymysql  # type: ignore
             import pymysql.cursors  # type: ignore
 
             self._driver_name = "pymysql"
             kwargs: Dict[str, Any] = {
-                "host": self.cfg["host"],
-                "port": int(self.cfg.get("port", 3306)),
+                "host": host,
+                "port": port,
                 "user": self.cfg["user"],
                 "password": self.cfg["password"],
                 "database": self.cfg["database"],
                 "charset": "utf8mb4",
                 "cursorclass": pymysql.cursors.DictCursor,
                 "autocommit": False,
-                "connect_timeout": 10,
+                "connect_timeout": connect_timeout,
+                "read_timeout": read_timeout,
+                "write_timeout": write_timeout,
             }
-            if ssl_cfg:
-                kwargs["ssl"] = {}
-            self._conn = pymysql.connect(**kwargs)
-            return
+            if ssl_ctx is not None:
+                kwargs["ssl"] = ssl_ctx
+            return pymysql.connect(**kwargs)
         except ImportError:
             pass
 
@@ -450,81 +595,186 @@ class MySQLAdapter(DatabaseAdapter):
             import mysql.connector  # type: ignore
 
             self._driver_name = "mysql.connector"
-            self._conn = mysql.connector.connect(
-                host=self.cfg["host"],
-                port=int(self.cfg.get("port", 3306)),
-                user=self.cfg["user"],
-                password=self.cfg["password"],
-                database=self.cfg["database"],
-                charset="utf8mb4",
-                autocommit=False,
-                connection_timeout=10,
-            )
-            return
+            mc_kwargs: Dict[str, Any] = {
+                "host": host,
+                "port": port,
+                "user": self.cfg["user"],
+                "password": self.cfg["password"],
+                "database": self.cfg["database"],
+                "charset": "utf8mb4",
+                "autocommit": False,
+                "connection_timeout": connect_timeout,
+            }
+            if ssl_ctx is not None:
+                mc_kwargs["ssl_disabled"] = False
+                if ssl_ca and os.path.isfile(ssl_ca):
+                    mc_kwargs["ssl_ca"] = ssl_ca
+            else:
+                mc_kwargs["ssl_disabled"] = True
+            return mysql.connector.connect(**mc_kwargs)
         except ImportError as exc:
             raise RuntimeError(
-                "Chưa cài driver MySQL cho Python (cần pymysql trong requirements.txt hoặc pip install PyMySQL)."
+                "Chưa cài driver MySQL cho Python (cần PyMySQL>=1.1.0 trong requirements.txt hoặc pip install PyMySQL)."
             ) from exc
 
-    def _ensure_conn(self) -> None:
-        if self._conn is None:
-            self._connect()
-            return
-        try:
-            if self._driver_name == "pymysql":
-                self._conn.ping(reconnect=True)
-            else:
-                self._conn.ping(reconnect=True, attempts=2, delay=1)
-        except Exception:
-            self._connect()
+    def _acquire_raw_conn(self) -> Any:
+        while True:
+            try:
+                raw = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if self._driver_name == "pymysql":
+                    raw.ping(reconnect=True)
+                else:
+                    raw.ping(reconnect=True, attempts=2, delay=1)
+                return raw
+            except Exception:
+                try:
+                    raw.close()
+                except Exception:
+                    pass
+        return self._open_raw_conn()
 
-    @staticmethod
-    def _adapt_sql(sql: str) -> str:
-        return sql.replace("?", "%s")
+    @contextlib.contextmanager
+    def _borrow_conn(self) -> Iterator[Any]:
+        raw = self._acquire_raw_conn()
+        try:
+            yield raw
+        except Exception:
+            try:
+                raw.close()
+            except Exception:
+                pass
+            raise
+        else:
+            try:
+                # Xóa snapshot/giao dịch dở để kết nối trong pool luôn thấy dữ liệu mới nhất
+                raw.rollback()
+                self._pool.put_nowait(raw)
+            except Exception:
+                try:
+                    raw.close()
+                except Exception:
+                    pass
+
+    def _make_cursor(self, conn: Any, dict_rows: bool = True) -> Any:
+        if self._driver_name == "mysql.connector":
+            return conn.cursor(dictionary=dict_rows)
+        return conn.cursor()
 
     def init_schema(self) -> None:
         schema_path = self.schema_dir / "schema.mysql.sql"
         stmts = _split_sql_statements(schema_path.read_text(encoding="utf-8"))
-        with self.lock:
-            self._ensure_conn()
-            cur = self._conn.cursor()
-            for stmt in stmts:
-                cur.execute(stmt)
-            try:
-                cur.execute("SHOW COLUMNS FROM exams")
-                existing_cols = {row.get("Field") if isinstance(row, dict) else row[0] for row in cur.fetchall()}
-                if "leave_data_json" not in existing_cols:
-                    cur.execute("ALTER TABLE exams ADD COLUMN leave_data_json LONGTEXT NULL AFTER manual_match_overrides_json")
-                if "leave_match_overrides_json" not in existing_cols:
-                    cur.execute("ALTER TABLE exams ADD COLUMN leave_match_overrides_json LONGTEXT NULL AFTER leave_data_json")
-            except Exception:
-                pass
-            self._conn.commit()
-            cur.close()
+        max_attempts = 4
+        with self._init_schema_lock:
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    with self._borrow_conn() as conn:
+                        cur = self._make_cursor(conn, dict_rows=True)
+                        try:
+                            try:
+                                cur.execute("SET SESSION lock_wait_timeout = 12")
+                            except Exception:
+                                pass
+
+                            cur.execute("SHOW TABLES")
+                            raw_tables = cur.fetchall() or []
+                            existing_tables = set()
+                            for row in raw_tables:
+                                if isinstance(row, dict) and row:
+                                    existing_tables.add(str(next(iter(row.values()))).lower())
+                                elif row:
+                                    existing_tables.add(str(row[0]).lower())
+
+                            created_any = False
+                            for stmt in stmts:
+                                tbl = _extract_create_table_name(stmt)
+                                if tbl and tbl in existing_tables:
+                                    continue
+                                cur.execute(stmt)
+                                created_any = True
+                            if created_any:
+                                conn.commit()
+
+                            try:
+                                cur.execute("SHOW COLUMNS FROM exams")
+                                existing_cols = {
+                                    row.get("Field") if isinstance(row, dict) else row[0]
+                                    for row in (cur.fetchall() or [])
+                                }
+                                altered = False
+                                if "leave_data_json" not in existing_cols:
+                                    cur.execute(
+                                        "ALTER TABLE exams ADD COLUMN leave_data_json LONGTEXT NULL AFTER manual_match_overrides_json"
+                                    )
+                                    altered = True
+                                if "leave_match_overrides_json" not in existing_cols:
+                                    cur.execute(
+                                        "ALTER TABLE exams ADD COLUMN leave_match_overrides_json LONGTEXT NULL AFTER leave_data_json"
+                                    )
+                                    altered = True
+                                if altered:
+                                    conn.commit()
+                            except Exception:
+                                pass
+
+                            try:
+                                cur.execute("SET SESSION lock_wait_timeout = DEFAULT")
+                            except Exception:
+                                pass
+                        finally:
+                            try:
+                                cur.close()
+                            except Exception:
+                                pass
+                    return
+                except Exception as exc:
+                    if _is_transient_mysql_error(exc) and attempt < max_attempts:
+                        delay = 2 * attempt
+                        sys.stderr.write(
+                            f"[init_schema] MySQL/TiDB tạm thời gián đoạn (lần {attempt}/{max_attempts}): {exc}. Thử lại sau {delay}s...\n"
+                        )
+                        sys.stderr.flush()
+                        time.sleep(delay)
+                        continue
+                    raise
 
     def query_all(self, sql: str, params: Sequence[Any] = ()) -> List[Dict[str, Any]]:
-        q = self._adapt_sql(sql)
-        with self.lock:
-            self._ensure_conn()
-            if self._driver_name == "mysql.connector":
-                cur = self._conn.cursor(dictionary=True)
-            else:
-                cur = self._conn.cursor()
-            cur.execute(q, tuple(params))
-            rows = list(cur.fetchall())
-            cur.close()
-            return rows
+        has_params = bool(params)
+        q = _translate_qmarks_to_mysql(sql, has_params)
+        with self._borrow_conn() as conn:
+            cur = self._make_cursor(conn, dict_rows=True)
+            try:
+                if has_params:
+                    cur.execute(q, tuple(params))
+                else:
+                    cur.execute(q)
+                return list(cur.fetchall() or [])
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
-        q = self._adapt_sql(sql)
-        with self.lock:
-            self._ensure_conn()
-            cur = self._conn.cursor()
-            cur.execute(q, tuple(params))
-            rc = cur.rowcount
-            self._conn.commit()
-            cur.close()
-            return rc
+        has_params = bool(params)
+        q = _translate_qmarks_to_mysql(sql, has_params)
+        with self._borrow_conn() as conn:
+            cur = self._make_cursor(conn, dict_rows=False)
+            try:
+                if has_params:
+                    cur.execute(q, tuple(params))
+                else:
+                    cur.execute(q)
+                rc = cur.rowcount
+                conn.commit()
+                return rc
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
 
     def upsert_rows(self, table: str, columns: Sequence[str], pk_col: str, rows: Sequence[Sequence[Any]]) -> int:
         if not rows:
@@ -536,25 +786,41 @@ class MySQLAdapter(DatabaseAdapter):
             sql = f"INSERT INTO {table} ({cols_str}) VALUES ({placeholders}) ON DUPLICATE KEY UPDATE {updates}"
         else:
             sql = f"INSERT IGNORE INTO {table} ({cols_str}) VALUES ({placeholders})"
-        with self.lock:
-            self._ensure_conn()
-            cur = self._conn.cursor()
-            cur.executemany(sql, [tuple(r) for r in rows])
-            rc = cur.rowcount
-            self._conn.commit()
-            cur.close()
-            return rc
+        with self._borrow_conn() as conn:
+            cur = self._make_cursor(conn, dict_rows=False)
+            try:
+                cur.executemany(sql, [tuple(r) for r in rows])
+                rc = cur.rowcount
+                conn.commit()
+                return rc
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        while True:
+            try:
+                raw = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                raw.close()
+            except Exception:
+                pass
 
 
 def create_adapters(config: Dict[str, Any]) -> Tuple[DatabaseAdapter, Optional[DatabaseAdapter], Optional[str]]:
     """
     Returns (primary_adapter, secondary_adapter, warning_msg).
     - In 'sqlite': primary = SQLiteAdapter, secondary = None.
-    - In 'mysql': primary = MySQLAdapter, secondary = None (falls back to SQLite if MySQL unreachable).
+    - In 'mysql': primary = MySQLAdapter, secondary = None (falls back to SQLite if MySQL/TiDB unreachable).
     - In 'dual': primary = MySQLAdapter if reachable else SQLiteAdapter, secondary = SQLiteAdapter (both stay synced!).
     """
     schema_dir: Path = config["schema_dir"]  # type: ignore[assignment]
     sqlite_path: Path = config["sqlite_path"]  # type: ignore[assignment]
+    journal_mode = str(config.get("sqlite_journal_mode") or "")
     mode = str(config.get("mode", "sqlite"))
 
     sqlite_adapter: Optional[SQLiteAdapter] = None
@@ -562,15 +828,15 @@ def create_adapters(config: Dict[str, Any]) -> Tuple[DatabaseAdapter, Optional[D
     warning: Optional[str] = None
 
     if mode in ("sqlite", "dual") or not config.get("has_mysql_env"):
-        sqlite_adapter = SQLiteAdapter(sqlite_path, schema_dir)
+        sqlite_adapter = SQLiteAdapter(sqlite_path, schema_dir, journal_mode=journal_mode)
 
     if mode in ("mysql", "dual") and config.get("has_mysql_env"):
         try:
             mysql_adapter = MySQLAdapter(config["mysql"], schema_dir)  # type: ignore[arg-type]
         except Exception as exc:
-            warning = f"Không thể kết nối MySQL ({exc}); đang chạy dự phòng trên SQLite."
+            warning = f"Không thể kết nối MySQL/TiDB ({exc}); đang chạy dự phòng trên SQLite."
             if sqlite_adapter is None:
-                sqlite_adapter = SQLiteAdapter(sqlite_path, schema_dir)
+                sqlite_adapter = SQLiteAdapter(sqlite_path, schema_dir, journal_mode=journal_mode)
 
     if mode == "dual":
         if mysql_adapter is not None and sqlite_adapter is not None:
