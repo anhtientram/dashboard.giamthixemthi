@@ -184,6 +184,7 @@ export function createSyntheticDemoState() {
       orgLine3: 'GIÁO DỤC THƯỜNG XUYÊN QUẬN 12',
       shortOrgName: 'TRUNG TÂM GDNN-GDTX QUẬN 12',
       extraPapersPerRoom: 0,
+      excludedRoomNumbers: '13',
     },
     masterTeachers: teachers.map((t) => ({ ...t })),
     councils: [council],

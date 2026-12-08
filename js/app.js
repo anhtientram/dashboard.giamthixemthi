@@ -18,7 +18,9 @@ import {
   importRoomsFromExcel,
   importRoomsFromPdf,
   importTeacherWorkbook,
+  matchesRoomQuery,
   nextId,
+  parseExcludedSpec,
   parseRoomsFromText,
 } from './importers.js';
 import { createSyntheticDemoState } from './sample-data.js';
@@ -49,6 +51,7 @@ let swapSelection = null; // { sessionId, roomId, role }
 let previewDocType = 'f1a';
 let previewSessionFilter = 'ALL';
 let seedCounter = 1001;
+let selectedRoomIds = new Set();
 
 // ============================================================================
 // INITIALIZATION & PERSISTENCE
@@ -111,6 +114,7 @@ function createInitialEmptyState() {
       orgLine3: 'GIÁO DỤC THƯỜNG XUYÊN QUẬN 12',
       shortOrgName: 'TRUNG TÂM GDNN-GDTX QUẬN 12',
       extraPapersPerRoom: 0,
+      excludedRoomNumbers: '13',
     },
     rules: { ...DEFAULT_RULES },
     masterTeachers: [],
@@ -126,6 +130,10 @@ function loadState() {
       const parsed = JSON.parse(raw);
       if (parsed && Array.isArray(parsed.councils) && parsed.councils.length > 0) {
         if (!parsed.rules) parsed.rules = { ...DEFAULT_RULES };
+        if (!parsed.appMeta) parsed.appMeta = {};
+        if (parsed.appMeta.excludedRoomNumbers === undefined) {
+          parsed.appMeta.excludedRoomNumbers = '13';
+        }
         return parsed;
       }
     }
@@ -233,6 +241,7 @@ function renderCouncilTabs() {
       state.activeCouncilId = btn.dataset.cid;
       activeSessionTabId = null;
       swapSelection = null;
+      selectedRoomIds.clear();
       render();
     };
   });
@@ -578,13 +587,16 @@ function renderStep1(main, council) {
 async function handleTeacherFileUpload(file) {
   try {
     const buf = await file.arrayBuffer();
-    const res = await importTeacherWorkbook(buf, file.name);
+    const res = await importTeacherWorkbook(buf, file.name, {
+      excludedRoomNumbers: state.appMeta?.excludedRoomNumbers ?? '13',
+    });
     if (res.mode === 'matrix' && res.councils.length > 0) {
       state.masterTeachers = res.teachers;
       state.councils = res.councils;
       state.activeCouncilId = res.councils[0].id;
       activeSessionTabId = null;
       swapSelection = null;
+      selectedRoomIds.clear();
       toast(
         `Đã nhập thành công ${res.councils.length} hội đồng từ "${file.name}" (${res.teachers.length} giáo viên toàn trường).`
       );
@@ -726,8 +738,67 @@ function openPullMasterModal(council) {
 // ============================================================================
 // STEP 2: PHÒNG THI & BUỔI THI
 // ============================================================================
+function deleteRoomsByIds(council, idSet) {
+  if (!idSet || idSet.size === 0) return [];
+  const toDelete = council.rooms.filter((r) => idSet.has(r.id));
+  if (toDelete.length === 0) return [];
+  if (council.rooms.length - toDelete.length < 1) {
+    toast('Cần giữ lại ít nhất 1 phòng thi trong Hội đồng.', 'warn');
+    return [];
+  }
+
+  council.rooms = council.rooms.filter((r) => !idSet.has(r.id));
+  council.sessions.forEach((s) => {
+    if (Array.isArray(s.roomIds)) {
+      s.roomIds = s.roomIds.filter((id) => !idSet.has(id));
+    }
+  });
+  if (council.pins) {
+    Object.values(council.pins).forEach((sessPins) => {
+      if (!sessPins) return;
+      idSet.forEach((rid) => delete sessPins[rid]);
+    });
+  }
+  council.teachers.forEach((t) => {
+    if (Array.isArray(t.allowedRooms)) {
+      t.allowedRooms = t.allowedRooms.filter((id) => !idSet.has(id));
+    }
+  });
+  council.schedule = null;
+  swapSelection = null;
+  idSet.forEach((id) => selectedRoomIds.delete(id));
+  return toDelete;
+}
+
+function getNextAvailableRoomName(council, excludedSpec = '13') {
+  const excluded = parseExcludedSpec(excludedSpec);
+  const usedNames = new Set(council.rooms.map((r) => stripAccentsUpper(r.name)));
+  let maxP = 0;
+  council.rooms.forEach((r) => {
+    const m = stripAccentsUpper(r.name).match(/^P(\d+)$/);
+    if (m) maxP = Math.max(maxP, parseInt(m[1], 10));
+  });
+  let candidate = maxP + 1;
+  while (
+    excluded.has(String(candidate)) ||
+    excluded.has(`P${candidate}`) ||
+    usedNames.has(`P${candidate}`)
+  ) {
+    candidate++;
+  }
+  return `P${candidate}`;
+}
+
 function renderStep2(main, council) {
   const totalStudents = council.rooms.reduce((s, r) => s + (Number(r.studentCount) || 0), 0);
+  const validRoomIdSet = new Set(council.rooms.map((r) => r.id));
+  for (const id of Array.from(selectedRoomIds)) {
+    if (!validRoomIdSet.has(id)) selectedRoomIds.delete(id);
+  }
+  const hasP13 = council.rooms.some((r) => matchesRoomQuery(r.name, '13'));
+  const zeroCount = council.rooms.filter((r) => (Number(r.studentCount) || 0) <= 0).length;
+  const allSelected = council.rooms.length > 0 && selectedRoomIds.size === council.rooms.length;
+  const excludedSpec = state.appMeta?.excludedRoomNumbers ?? '13';
 
   main.innerHTML = `
     <div class="grid-2">
@@ -756,7 +827,7 @@ function renderStep2(main, council) {
             <div class="field"><label>Tiền tố</label><input type="text" id="qr-prefix" value="P" /></div>
             <div class="field"><label>Từ số</label><input type="number" id="qr-from" value="1" /></div>
             <div class="field"><label>Đến số</label><input type="number" id="qr-to" value="42" /></div>
-            <div class="field"><label>Bỏ qua số</label><input type="text" id="qr-exclude" value="13" /></div>
+            <div class="field"><label>Bỏ qua số</label><input type="text" id="qr-exclude" value="${esc(excludedSpec)}" /></div>
             <div class="field"><label>Phòng đặc biệt thêm</label><input type="text" id="qr-extra" value="CN1, CN2, HT1, HT2" /></div>
             <div class="field"><label>Sĩ số mặc định</label><input type="number" id="qr-cnt" value="28" /></div>
             <div class="field"><label>Đánh dấu Tầng trệt</label><input type="text" id="qr-gf" value="1-6" /></div>
@@ -767,18 +838,40 @@ function renderStep2(main, council) {
           </div>
         </details>
 
-        <div style="margin-bottom:8px;display:flex;gap:8px">
+        <!-- Room Cleanup Toolbar -->
+        <div class="room-cleanup-bar">
+          <div class="room-cleanup-title">🚫 Xoá phòng không sử dụng</div>
+          <div class="room-cleanup-controls">
+            <input type="text" id="quick-del-rooms-input" placeholder="Nhập phòng bỏ qua (VD: 13 hoặc P13, P20, HT2)" />
+            <button class="btn btn-sm btn-ghost-danger" id="btn-quick-del-rooms">🚫 Xoá phòng không dùng</button>
+            ${
+              hasP13
+                ? `<button class="btn btn-sm btn-danger-solid" id="btn-del-p13">🚫 Xoá ngay P13</button>`
+                : ''
+            }
+            <button class="btn btn-sm btn-outline" id="btn-del-zero-rooms" ${zeroCount === 0 ? 'disabled' : ''}>
+              🧹 Xoá phòng sĩ số = 0 (${zeroCount})
+            </button>
+            <button class="btn btn-sm btn-ghost-danger" id="btn-del-selected-rooms" ${selectedRoomIds.size === 0 ? 'disabled' : ''}>
+              🗑️ Xoá phòng đã chọn (${selectedRoomIds.size})
+            </button>
+          </div>
+        </div>
+
+        <div style="margin-bottom:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <button class="btn btn-sm btn-outline" id="btn-add-room">+ Thêm 1 phòng</button>
           <button class="btn btn-sm btn-outline" id="btn-sort-rooms">↕ Sắp xếp tên phòng</button>
+          <span style="font-size:12px;color:#64748b">Mẹo: Tích chọn nhiều phòng ở cột đầu hoặc nhập số phòng cần bỏ (VD: <code>13</code>) rồi bấm Xoá.</span>
         </div>
 
         <div class="table-wrap" style="max-height:420px">
-          <table class="data-table">
+          <table class="data-table room-table">
             <thead>
               <tr>
+                <th class="c" style="width:36px"><input type="checkbox" id="chk-all-rooms" ${allSelected ? 'checked' : ''} title="Chọn / bỏ chọn tất cả" /></th>
                 <th class="c" style="width:44px">TT</th>
                 <th>TÊN PHÒNG</th>
-                <th class="c" style="width:90px">SỐ THÍ SINH</th>
+                <th class="c" style="width:92px">SỐ THÍ SINH</th>
                 <th>KHU VỰC / TẦNG</th>
                 <th class="c" style="width:65px">XOÁ</th>
               </tr>
@@ -787,12 +880,13 @@ function renderStep2(main, council) {
               ${council.rooms
                 .map(
                   (rm, idx) => `
-                  <tr>
+                  <tr class="${selectedRoomIds.has(rm.id) ? 'row-selected' : ''}">
+                    <td class="c"><input type="checkbox" class="rm-select-chk" data-id="${rm.id}" ${selectedRoomIds.has(rm.id) ? 'checked' : ''} /></td>
                     <td class="c">${idx + 1}</td>
-                    <td><input type="text" class="rm-edit" data-id="${rm.id}" data-field="name" value="${esc(rm.name)}" style="font-weight:700" /></td>
-                    <td><input type="number" class="rm-edit" data-id="${rm.id}" data-field="studentCount" value="${rm.studentCount}" min="0" /></td>
+                    <td><input type="text" class="rm-edit rm-name-inp" data-id="${rm.id}" data-field="name" value="${esc(rm.name)}" style="font-weight:700" /></td>
+                    <td><input type="number" class="rm-edit rm-cnt-inp" data-id="${rm.id}" data-field="studentCount" value="${rm.studentCount}" min="0" /></td>
                     <td>
-                      <select class="rm-edit" data-id="${rm.id}" data-field="zone">
+                      <select class="rm-edit rm-zone-inp" data-id="${rm.id}" data-field="zone">
                         <option value="" ${!rm.zone ? 'selected' : ''}>—</option>
                         <option value="Tầng trệt" ${rm.zone === 'Tầng trệt' ? 'selected' : ''}>Tầng trệt</option>
                         <option value="Lầu 1" ${rm.zone === 'Lầu 1' ? 'selected' : ''}>Lầu 1</option>
@@ -901,19 +995,97 @@ function renderStep2(main, council) {
   };
 
   document.getElementById('btn-gen-rooms').onclick = () => {
+    const exVal = document.getElementById('qr-exclude').value;
+    state.appMeta.excludedRoomNumbers = exVal;
     const rms = generateQuickRooms({
       prefix: document.getElementById('qr-prefix').value.trim() || 'P',
       from: parseInt(document.getElementById('qr-from').value, 10) || 1,
       to: parseInt(document.getElementById('qr-to').value, 10) || 10,
-      exclude: document.getElementById('qr-exclude').value,
+      exclude: exVal,
       extra: document.getElementById('qr-extra').value,
       defaultCount: parseInt(document.getElementById('qr-cnt').value, 10) || 28,
       groundFloorRange: document.getElementById('qr-gf').value,
     });
+    selectedRoomIds.clear();
     applyNewRooms(council, rms);
     toast(`Đã tạo ${rms.length} phòng thi.`);
     render();
   };
+
+  // Room cleanup handlers
+  const runQuickRoomDelete = (queryText) => {
+    const matched = council.rooms.filter((r) => matchesRoomQuery(r.name, queryText));
+    if (matched.length === 0) {
+      toast(`Không tìm thấy phòng nào khớp với "${queryText}".`, 'warn');
+      return;
+    }
+    const deleted = deleteRoomsByIds(council, new Set(matched.map((r) => r.id)));
+    if (deleted.length > 0) {
+      render();
+      toast(`Đã xoá ${deleted.length} phòng: ${deleted.map((r) => r.name).join(', ')}.`);
+    }
+  };
+
+  document.getElementById('btn-quick-del-rooms').onclick = () => {
+    const inp = document.getElementById('quick-del-rooms-input');
+    const q = inp ? inp.value.trim() : '';
+    if (!q) {
+      toast('Nhập tên hoặc số phòng cần xoá (ví dụ: 13 hoặc P13, P20).', 'warn');
+      return;
+    }
+    runQuickRoomDelete(q);
+  };
+
+  document.getElementById('quick-del-rooms-input').onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      document.getElementById('btn-quick-del-rooms').click();
+    }
+  };
+
+  const delP13Btn = document.getElementById('btn-del-p13');
+  if (delP13Btn) {
+    delP13Btn.onclick = () => runQuickRoomDelete('13');
+  }
+
+  document.getElementById('btn-del-zero-rooms').onclick = () => {
+    const zeros = council.rooms.filter((r) => (Number(r.studentCount) || 0) <= 0);
+    if (zeros.length === 0) return;
+    const deleted = deleteRoomsByIds(council, new Set(zeros.map((r) => r.id)));
+    if (deleted.length > 0) {
+      render();
+      toast(`Đã xoá ${deleted.length} phòng sĩ số = 0: ${deleted.map((r) => r.name).join(', ')}.`);
+    }
+  };
+
+  document.getElementById('btn-del-selected-rooms').onclick = () => {
+    if (selectedRoomIds.size === 0) return;
+    const deleted = deleteRoomsByIds(council, new Set(selectedRoomIds));
+    if (deleted.length > 0) {
+      render();
+      toast(`Đã xoá ${deleted.length} phòng đã chọn: ${deleted.map((r) => r.name).join(', ')}.`);
+    }
+  };
+
+  const chkAllRooms = document.getElementById('chk-all-rooms');
+  if (chkAllRooms) {
+    chkAllRooms.onchange = () => {
+      if (chkAllRooms.checked) {
+        council.rooms.forEach((r) => selectedRoomIds.add(r.id));
+      } else {
+        selectedRoomIds.clear();
+      }
+      render();
+    };
+  }
+
+  main.querySelectorAll('.rm-select-chk').forEach((chk) => {
+    chk.onchange = () => {
+      if (chk.checked) selectedRoomIds.add(chk.dataset.id);
+      else selectedRoomIds.delete(chk.dataset.id);
+      render();
+    };
+  });
 
   document.getElementById('btn-paste-rooms').onclick = () => {
     openModal(
@@ -946,7 +1118,7 @@ function renderStep2(main, council) {
   document.getElementById('btn-add-room').onclick = () => {
     const newRm = {
       id: nextId('rm'),
-      name: `P${council.rooms.length + 1}`,
+      name: getNextAvailableRoomName(council, state.appMeta?.excludedRoomNumbers ?? '13'),
       studentCount: 28,
       zone: '',
     };
@@ -968,18 +1140,22 @@ function renderStep2(main, council) {
       if (!rm) return;
       rm[inp.dataset.field] =
         inp.dataset.field === 'studentCount' ? Number(inp.value) || 0 : inp.value.trim();
-      saveState();
-      renderCouncilTabs();
+      if (inp.dataset.field === 'studentCount' || inp.dataset.field === 'name') {
+        render();
+      } else {
+        saveState();
+        renderCouncilTabs();
+      }
     };
   });
 
   main.querySelectorAll('.btn-del-rm').forEach((btn) => {
     btn.onclick = () => {
-      council.rooms = council.rooms.filter((x) => x.id !== btn.dataset.id);
-      council.sessions.forEach((s) => {
-        if (Array.isArray(s.roomIds)) s.roomIds = s.roomIds.filter((id) => id !== btn.dataset.id);
-      });
-      render();
+      const deleted = deleteRoomsByIds(council, new Set([btn.dataset.id]));
+      if (deleted.length > 0) {
+        render();
+        toast(`Đã xoá phòng ${deleted[0].name}.`);
+      }
     };
   });
 

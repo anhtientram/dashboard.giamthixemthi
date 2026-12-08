@@ -54,44 +54,89 @@ function parseCsvText(text) {
   return lines.map(parseLine);
 }
 
-function defaultRoomsForCount(count, councilHint = '') {
+export function parseExcludedSpec(excludedSpec = '13') {
+  return new Set(
+    String(excludedSpec || '')
+      .split(/[,;\s]+/)
+      .map((s) => stripAccentsUpper(s).replace(/^PHÒNG\s*|^PHONG\s*/i, ''))
+      .filter(Boolean)
+  );
+}
+
+export function matchesRoomQuery(roomName, queryText) {
+  const tokens = String(queryText || '')
+    .split(/[,;\n\s]+/)
+    .map((s) => stripAccentsUpper(s).replace(/^PHÒNG\s*|^PHONG\s*/i, ''))
+    .filter(Boolean);
+  if (tokens.length === 0) return false;
+
+  const normRoom = stripAccentsUpper(roomName).replace(/^PHÒNG\s*|^PHONG\s*/i, '').trim();
+  const numMatch = normRoom.match(/^P?(\d+)$/);
+  const roomNum = numMatch ? numMatch[1] : null;
+
+  return tokens.some((tok) => {
+    if (tok === normRoom) return true;
+    if (roomNum && (tok === roomNum || tok === `P${roomNum}`)) return true;
+    return false;
+  });
+}
+
+function defaultRoomsForCount(count, councilHint = '', excludedSpec = '13') {
   const n = Math.max(1, Number(count) || 1);
   const rooms = [];
   const upper = stripAccentsUpper(councilHint);
-  const isCS2 = upper.includes('HS') || upper.includes('CS2');
+  const isCS2 = upper.includes('CS2') || (upper.includes('HS') && !upper.includes('CS1'));
   const isEvening = upper.includes('10D') || upper.includes('11D') || upper.includes('12D');
+  const excluded = parseExcludedSpec(excludedSpec);
+
+  const isExcludedNum = (num) => excluded.has(String(num)) || excluded.has(`P${num}`);
 
   if (isEvening && !upper.includes('12D')) {
-    for (let i = 5; i < 5 + n; i++) {
-      rooms.push({ id: nextId('rm'), name: `P${i}`, studentCount: 28, zone: 'Tầng trệt' });
+    let pNum = 5;
+    while (rooms.length < n) {
+      if (!isExcludedNum(pNum)) {
+        rooms.push({ id: nextId('rm'), name: `P${pNum}`, studentCount: 28, zone: 'Tầng trệt' });
+      }
+      pNum++;
     }
     return rooms;
   }
   if (upper.includes('12D')) {
-    for (let i = 1; i <= n; i++) {
-      rooms.push({ id: nextId('rm'), name: `P${i}`, studentCount: 28, zone: 'Tầng trệt' });
+    let pNum = 1;
+    while (rooms.length < n) {
+      if (!isExcludedNum(pNum)) {
+        rooms.push({ id: nextId('rm'), name: `P${pNum}`, studentCount: 28, zone: 'Tầng trệt' });
+      }
+      pNum++;
     }
     return rooms;
   }
   if (isCS2) {
-    for (let i = 1; i <= n; i++) {
-      rooms.push({ id: nextId('rm'), name: `P${i}`, studentCount: 28, zone: i <= 4 ? 'Tầng trệt' : '' });
+    let pNum = 1;
+    while (rooms.length < n) {
+      if (!isExcludedNum(pNum)) {
+        rooms.push({
+          id: nextId('rm'),
+          name: `P${pNum}`,
+          studentCount: 28,
+          zone: pNum <= 4 ? 'Tầng trệt' : '',
+        });
+      }
+      pNum++;
     }
     return rooms;
   }
-  // Standard daytime CS1: P1..P12, skip P13, P14..
+  // Standard daytime CS1: P1..P12, skip excluded (e.g. P13), P14..
   let pNum = 1;
   while (rooms.length < n) {
-    if (pNum === 13) {
-      pNum++;
-      continue;
+    if (!isExcludedNum(pNum)) {
+      rooms.push({
+        id: nextId('rm'),
+        name: `P${pNum}`,
+        studentCount: pNum <= 2 ? 30 : 28,
+        zone: pNum <= 6 ? 'Tầng trệt' : '',
+      });
     }
-    rooms.push({
-      id: nextId('rm'),
-      name: `P${pNum}`,
-      studentCount: pNum <= 2 ? 30 : 28,
-      zone: pNum <= 6 ? 'Tầng trệt' : '',
-    });
     pNum++;
   }
   return rooms;
@@ -124,7 +169,7 @@ function detectMatrixSheet(sheet) {
   return null;
 }
 
-function parseMatrixSheet(sheet, detection) {
+function parseMatrixSheet(sheet, detection, excludedSpec = '13') {
   const { headerRow, colHo, colTen, colMon, colGhiChu, acc } = detection;
   const maxCol = Math.min(sheet.maxCol, colGhiChu ? colGhiChu - 1 : sheet.maxCol);
 
@@ -340,7 +385,7 @@ function parseMatrixSheet(sheet, detection) {
 
     const councilLabel =
       camp === 'CHUNG' ? sheet.name : `${sheet.name} (${camp})`;
-    const rooms = defaultRoomsForCount(maxRooms, `${sheet.name} ${camp}`);
+    const rooms = defaultRoomsForCount(maxRooms, `${sheet.name} ${camp}`, excludedSpec);
 
     // Filter teachers who actually participate in at least one session of this campus (or include all if single campus)
     const activeTeacherIds = new Set();
@@ -498,7 +543,8 @@ function parseSimpleRosterRows(rows2D, sheetName = 'Hội đồng thi') {
 /**
  * Main entry for uploading an Excel (.xlsx) or CSV (.csv) teacher roster.
  */
-export async function importTeacherWorkbook(arrayBuffer, filename = '') {
+export async function importTeacherWorkbook(arrayBuffer, filename = '', options = {}) {
+  const excludedSpec = options.excludedRoomNumbers ?? '13';
   const lower = filename.toLowerCase();
   if (lower.endsWith('.csv') || lower.endsWith('.tsv') || lower.endsWith('.txt')) {
     const text = new TextDecoder('utf-8').decode(arrayBuffer);
@@ -524,7 +570,7 @@ export async function importTeacherWorkbook(arrayBuffer, filename = '') {
   for (const sheet of wb.sheets) {
     const matrixDet = detectMatrixSheet(sheet);
     if (matrixDet) {
-      const parsed = parseMatrixSheet(sheet, matrixDet);
+      const parsed = parseMatrixSheet(sheet, matrixDet, excludedSpec);
       parsed.teachers.forEach(addMasterTeacher);
       allCouncils.push(...parsed.councils);
     }

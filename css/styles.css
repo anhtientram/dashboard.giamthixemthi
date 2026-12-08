@@ -198,6 +198,9 @@ body {
 .btn-ghost-danger { background: transparent; color: #ef4444; border-color: rgba(239, 68, 68, 0.35); }
 .topbar .btn-ghost-danger { color: #fecaca; border-color: rgba(254, 202, 202, 0.45); }
 .btn-ghost-danger:hover { background: var(--danger-soft); color: var(--danger); }
+.btn-danger-solid { background: var(--danger); color: #fff; border-color: var(--danger); }
+.btn-danger-solid:hover { background: #991b1b; }
+.btn:disabled { opacity: 0.48; cursor: not-allowed; }
 .file-btn { position: relative; overflow: hidden; }
 
 /* Forms */
@@ -269,7 +272,42 @@ input:focus, select:focus, textarea:focus {
   vertical-align: middle;
 }
 .data-table tr:hover td { background: #f8fafc; }
+.data-table tr.row-selected td { background: #eff6ff; }
 .data-table th.c, .data-table td.c { text-align: center; }
+
+/* Room Cleanup Bar & Step 2 Table Readability */
+.room-cleanup-bar {
+  background: #fff7ed;
+  border: 1px solid #fed7aa;
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+.room-cleanup-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #9a3412;
+  margin-bottom: 6px;
+}
+.room-cleanup-controls {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.room-cleanup-controls input[type="text"] {
+  flex: 1;
+  min-width: 210px;
+  padding: 5px 9px;
+}
+.rm-name-inp { min-width: 72px; }
+.rm-cnt-inp { min-width: 66px; }
+.rm-zone-inp { min-width: 104px; }
+.ss-edit[data-field="code"] { min-width: 48px; }
+.ss-edit[data-field="weekday"] { min-width: 84px; }
+.ss-edit[data-field="date"] { min-width: 94px; }
+.ss-edit[data-field="subject"] { min-width: 130px; }
+.ss-edit[data-field="duration"] { min-width: 52px; }
 
 /* Badges & Pills */
 .badge {
