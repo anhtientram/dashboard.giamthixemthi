@@ -22,7 +22,7 @@ if str(APP_DIR) not in sys.path:
 
 from db.adapters import DatabaseAdapter, MySQLAdapter, SQLiteAdapter, create_adapters
 from db.config import load_db_config
-from db.repository import ExamRepository, StateConflictError
+from db.repository import ExamRepository, StateConflictError, sanitize_device_id
 from db.sync import sync_direct, sync_with_remote_wasmer
 
 CONFIG: Dict[str, Any] = {}
@@ -94,10 +94,18 @@ class ExamServerHandler(SimpleHTTPRequestHandler):
             return True
         return False
 
+    def _extract_device_id(self, query: Dict[str, list[str]], body: Dict[str, Any] | None = None) -> str:
+        raw = (
+            self.headers.get("X-Device-Id", "")
+            or (query.get("deviceId", [""])[0] if query else "")
+            or (body.get("deviceId", "") if isinstance(body, dict) else "")
+        )
+        return sanitize_device_id(raw)
+
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Sync-Token")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Sync-Token, X-Device-Id")
         self.end_headers()
 
     def do_GET(self) -> None:
@@ -125,14 +133,17 @@ class ExamServerHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/state/version":
             try:
-                self._send_json({"ok": True, **REPO.get_revision_info()})
+                did = self._extract_device_id(query)
+                info = REPO.get_device_revision_info(did) if did else REPO.get_revision_info()
+                self._send_json({"ok": True, **info})
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, 500)
             return
 
         if path == "/api/state/load":
             try:
-                bundle = REPO.load_full_bundle()
+                did = self._extract_device_id(query)
+                bundle = REPO.load_device_bundle(did) if did else REPO.load_full_bundle()
                 self._send_json({"ok": True, "bundle": bundle})
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, 500)
@@ -227,15 +238,25 @@ class ExamServerHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/state/save":
             try:
+                did = self._extract_device_id(query, body)
                 base_revision = body.get("baseRevision")
                 force = bool(body.get("force", False))
                 explicit_reset = bool(body.get("explicitReset", False))
-                res = REPO.save_full_bundle(
-                    body,
-                    base_revision=base_revision,
-                    force=force,
-                    explicit_reset=explicit_reset,
-                )
+                if did:
+                    res = REPO.save_device_bundle(
+                        did,
+                        body,
+                        base_revision=base_revision,
+                        force=force,
+                        explicit_reset=explicit_reset,
+                    )
+                else:
+                    res = REPO.save_full_bundle(
+                        body,
+                        base_revision=base_revision,
+                        force=force,
+                        explicit_reset=explicit_reset,
+                    )
                 self._send_json({"ok": True, **res})
             except StateConflictError as conflict:
                 self._send_json(

@@ -163,6 +163,15 @@ CREATE TABLE IF NOT EXISTS sync_metadata (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS device_states (
+  device_id TEXT PRIMARY KEY,
+  revision INTEGER NOT NULL DEFAULT 0,
+  teacher_count INTEGER NOT NULL DEFAULT 0,
+  bundle_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_teachers_name ON teachers(ten, ho);
 CREATE INDEX IF NOT EXISTS idx_teachers_cat ON teachers(category, role);
 CREATE INDEX IF NOT EXISTS idx_shifts_exam ON exam_shifts(exam_id, sort_order);

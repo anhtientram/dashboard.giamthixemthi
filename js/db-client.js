@@ -1,9 +1,39 @@
 // js/db-client.js
-// Frontend Database Bridge with Optimistic Concurrency Control (Revision Check),
-// strict dirty tracking (zero blind writes on read-only views/tab switches),
-// and automatic background sync when another device updates the database.
+// Per-Device Isolated Storage Bridge:
+// Each device generates and stores its own unique `deviceId` in localStorage.
+// All server reads/writes are strictly partitioned by `deviceId` (device_states table),
+// so Device A and Device B keep completely independent data and NEVER overwrite or sync each other.
+
+const DEVICE_ID_KEY = 'xep_giam_thi_device_id_v1';
+
+function generateDeviceId() {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    }
+  } catch {
+    // fallback below
+  }
+  const rnd = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+  return `dev_${rnd.slice(0, 16)}`;
+}
+
+function loadOrCreateDeviceId() {
+  try {
+    const existing = String(localStorage.getItem(DEVICE_ID_KEY) || '').trim();
+    if (existing && /^[A-Za-z0-9._:-]{6,96}$/.test(existing)) {
+      return existing;
+    }
+    const fresh = generateDeviceId();
+    localStorage.setItem(DEVICE_ID_KEY, fresh);
+    return fresh;
+  } catch {
+    return generateDeviceId();
+  }
+}
 
 export function createDbClient() {
+  let deviceId = loadOrCreateDeviceId();
   let online = false;
   let healthInfo = null;
   let currentRevision = 0;
@@ -11,22 +41,25 @@ export function createDbClient() {
   let pendingExplicitReset = false;
   let saveTimer = null;
   let inFlightSave = null;
-  let pollTimer = null;
-  let pollInFlight = false;
   let lastSavedAt = null;
   let lastError = '';
   let conflictActive = false;
 
   let onStatusChange = null;
-  let onRemoteUpdateCb = null;
   let onConflictCb = null;
   let latestGetBundleFn = null;
+
+  function shortDeviceCode() {
+    const clean = deviceId.replace(/^dev_/i, '').toUpperCase();
+    return clean.slice(0, 6) || deviceId.slice(0, 6).toUpperCase();
+  }
 
   async function rawApiFetch(url, options = {}) {
     const resp = await fetch(url, {
       cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
+        'X-Device-Id': deviceId,
         ...(options.headers || {}),
       },
       ...options,
@@ -73,69 +106,8 @@ export function createDbClient() {
     return tCnt > 0 || sCnt > 0 || hCnt > 0;
   }
 
-  async function checkRemoteVersion() {
-    if (!online || inFlightSave || pollInFlight || conflictActive) return;
-    pollInFlight = true;
-    try {
-      const ver = await apiJson('/api/state/version', { method: 'GET' });
-      const serverRev = Number(ver.revision || 0);
-      if (serverRev > currentRevision) {
-        const loadRes = await apiJson('/api/state/load', { method: 'GET' });
-        const freshBundle = loadRes.bundle || {};
-        if (!dirty && !saveTimer) {
-          currentRevision = Number(freshBundle.revision || serverRev);
-          if (freshBundle.dbInfo) {
-            healthInfo = { ...healthInfo, counts: freshBundle.dbInfo.counts };
-          }
-          if (onRemoteUpdateCb) onRemoteUpdateCb(freshBundle);
-          notifyStatus();
-        } else if (onConflictCb) {
-          conflictActive = true;
-          onConflictCb({
-            reason: 'REMOTE_AHEAD',
-            serverRevision: Number(freshBundle.revision || serverRev),
-            serverUpdatedAt: freshBundle.updatedAt || ver.updatedAt || '',
-            serverBundle: freshBundle,
-            localBundle: latestGetBundleFn ? latestGetBundleFn() : null,
-          });
-        }
-      }
-    } catch {
-      // ignore transient poll failures
-    } finally {
-      pollInFlight = false;
-    }
-  }
-
-  function startPolling() {
-    stopPolling();
-    pollTimer = setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        checkRemoteVersion();
-      }
-    }, 6000);
-    window.addEventListener('focus', checkRemoteVersion);
-    document.addEventListener('visibilitychange', handleVisibilityCheck);
-  }
-
-  function handleVisibilityCheck() {
-    if (document.visibilityState === 'visible') {
-      checkRemoteVersion();
-    }
-  }
-
-  function stopPolling() {
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
-    window.removeEventListener('focus', checkRemoteVersion);
-    document.removeEventListener('visibilitychange', handleVisibilityCheck);
-  }
-
-  async function init({ getLocalBundle, applyLoadedBundle, onStatus, onRemoteUpdate, onConflict }) {
+  async function init({ getLocalBundle, applyLoadedBundle, onStatus, onConflict }) {
     onStatusChange = onStatus || null;
-    onRemoteUpdateCb = onRemoteUpdate || null;
     onConflictCb = onConflict || null;
     latestGetBundleFn = getLocalBundle || null;
 
@@ -145,19 +117,20 @@ export function createDbClient() {
       healthInfo = health;
       lastError = '';
 
-      const loadRes = await apiJson('/api/state/load', { method: 'GET' });
+      const loadRes = await apiJson(`/api/state/load?deviceId=${encodeURIComponent(deviceId)}`, { method: 'GET' });
       const dbBundle = loadRes.bundle || {};
       currentRevision = Number(dbBundle.revision || 0);
       const localBundle = getLocalBundle();
 
       let migrated = false;
-      // Only migrate localStorage -> DB if server DB is genuinely brand new (revision === 0 & empty)
-      // AND local device holds real user Smart data. Never overwrite populated server DB!
+      // Only migrate THIS device's own localStorage -> THIS device's own device_states row
+      // when this device_id has no server row yet (revision === 0 & empty) AND local browser has real data.
       if (currentRevision === 0 && isBundleEmpty(dbBundle) && hasRealLocalData(localBundle)) {
         const saveRes = await apiJson('/api/state/save', {
           method: 'POST',
           body: JSON.stringify({
             ...localBundle,
+            deviceId,
             baseRevision: 0,
             force: false,
             explicitReset: false,
@@ -167,7 +140,7 @@ export function createDbClient() {
         healthInfo = { ...healthInfo, counts: saveRes.counts };
         lastSavedAt = saveRes.savedAt || new Date().toISOString();
         migrated = true;
-      } else if (!isBundleEmpty(dbBundle) || currentRevision > 0 || dbBundle.smartExam || dbBundle.classicState) {
+      } else if (!isBundleEmpty(dbBundle) || currentRevision > 0) {
         applyLoadedBundle(dbBundle);
         if (dbBundle.dbInfo) {
           healthInfo = { ...healthInfo, counts: dbBundle.dbInfo.counts };
@@ -177,15 +150,14 @@ export function createDbClient() {
       dirty = false;
       pendingExplicitReset = false;
       conflictActive = false;
-      startPolling();
       notifyStatus();
-      return { online: true, migrated, revision: currentRevision, health: healthInfo };
+      return { online: true, migrated, deviceId, revision: currentRevision, health: healthInfo };
     } catch (err) {
       online = false;
       healthInfo = null;
       lastError = err?.message || 'Offline';
       notifyStatus();
-      return { online: false, migrated: false, error: lastError };
+      return { online: false, migrated: false, deviceId, error: lastError };
     }
   }
 
@@ -197,6 +169,7 @@ export function createDbClient() {
     }
     const payload = {
       ...bundle,
+      deviceId,
       baseRevision: currentRevision,
       force: Boolean(force),
       explicitReset: Boolean(explicitReset || pendingExplicitReset),
@@ -214,7 +187,7 @@ export function createDbClient() {
       if (status === 409 && data?.conflict) {
         dirty = true;
         conflictActive = true;
-        lastError = 'Xung đột đồng bộ từ thiết bị khác';
+        lastError = 'Phát hiện phiên bản mới hơn trên cùng mã thiết bị';
         notifyStatus();
         if (onConflictCb) {
           onConflictCb({
@@ -265,7 +238,7 @@ export function createDbClient() {
   }
 
   function flushKeepalive(getBundleFn) {
-    // CRITICAL SAFETY RULE: Never write on tab blur / unload unless THIS tab actually made local edits!
+    // Only flush if THIS tab actually made unsaved edits for THIS deviceId
     if (!online || !dirty || conflictActive) return;
     if (saveTimer) {
       clearTimeout(saveTimer);
@@ -274,11 +247,15 @@ export function createDbClient() {
     const bundle = getBundleFn ? getBundleFn() : latestGetBundleFn ? latestGetBundleFn() : null;
     if (!bundle) return;
     try {
-      fetch('/api/state/save', {
+      fetch(`/api/state/save?deviceId=${encodeURIComponent(deviceId)}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-Id': deviceId,
+        },
         body: JSON.stringify({
           ...bundle,
+          deviceId,
           baseRevision: currentRevision,
           force: false,
           explicitReset: pendingExplicitReset,
@@ -305,17 +282,46 @@ export function createDbClient() {
 
   async function pullLatestFromServer() {
     if (!online) return null;
-    const loadRes = await apiJson('/api/state/load', { method: 'GET' });
+    const loadRes = await apiJson(`/api/state/load?deviceId=${encodeURIComponent(deviceId)}`, { method: 'GET' });
     const bundle = loadRes.bundle || {};
-    acceptServerRevision(bundle.revision || currentRevision);
+    acceptServerRevision(bundle.revision || 0);
     return bundle;
   }
 
+  function setDeviceId(nextId) {
+    const clean = String(nextId || '')
+      .trim()
+      .replace(/[^A-Za-z0-9._:-]+/g, '')
+      .slice(0, 96);
+    if (!clean || clean.length < 4) {
+      throw new Error('Mã thiết bị cần tối thiểu 4 ký tự (chữ, số, -, _).');
+    }
+    deviceId = clean;
+    try {
+      localStorage.setItem(DEVICE_ID_KEY, deviceId);
+    } catch {
+      // ignore
+    }
+    currentRevision = 0;
+    dirty = false;
+    pendingExplicitReset = false;
+    conflictActive = false;
+    notifyStatus();
+    return deviceId;
+  }
+
+  function resetToNewDeviceId() {
+    return setDeviceId(generateDeviceId());
+  }
+
   function getStatus() {
+    const shortId = shortDeviceCode();
     if (!online) {
       return {
         online: false,
-        syncText: 'Lưu trên trình duyệt',
+        deviceId,
+        shortDeviceId: shortId,
+        syncText: `Máy ${shortId} · Cục bộ`,
         syncTone: 'offline',
         revision: currentRevision,
         dirty,
@@ -329,7 +335,9 @@ export function createDbClient() {
     if (conflictActive) {
       return {
         online: true,
-        syncText: 'Cần đồng bộ lại',
+        deviceId,
+        shortDeviceId: shortId,
+        syncText: `Máy ${shortId} · Cần kiểm tra`,
         syncTone: 'warn',
         revision: currentRevision,
         dirty,
@@ -343,7 +351,9 @@ export function createDbClient() {
     if (inFlightSave || dirty) {
       return {
         online: true,
-        syncText: 'Đang lưu đồng bộ...',
+        deviceId,
+        shortDeviceId: shortId,
+        syncText: `Máy ${shortId} · Đang lưu...`,
         syncTone: 'saving',
         revision: currentRevision,
         dirty,
@@ -356,7 +366,9 @@ export function createDbClient() {
     }
     return {
       online: true,
-      syncText: 'Đã đồng bộ',
+      deviceId,
+      shortDeviceId: shortId,
+      syncText: `Máy ${shortId} · Đã lưu riêng`,
       syncTone: 'ok',
       revision: currentRevision,
       dirty: false,
@@ -375,8 +387,10 @@ export function createDbClient() {
     flushKeepalive,
     acceptServerRevision,
     pullLatestFromServer,
-    checkRemoteVersion,
-    stopPolling,
+    setDeviceId,
+    resetToNewDeviceId,
+    getDeviceId: () => deviceId,
+    getShortDeviceId: shortDeviceCode,
     isDirty: () => dirty,
     getRevision: () => currentRevision,
     getStatus,

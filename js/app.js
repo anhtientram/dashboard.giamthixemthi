@@ -38,7 +38,12 @@ import {
   normalizePeriodOfDay,
 } from './smart-filter.js';
 import { createSmartController } from './smart-ui.js';
-import { buildFullSmartBackupPayload } from './store-smart.js';
+import {
+  MASTER_DB_KEY,
+  SMART_EXAM_KEY,
+  SMART_META_KEY,
+  buildFullSmartBackupPayload,
+} from './store-smart.js';
 import {
   compareRoomNames,
   formatFullName,
@@ -2676,17 +2681,87 @@ async function bootstrap() {
 
   const btnSyncNow = document.getElementById('btn-sync-now');
   if (btnSyncNow) {
-    btnSyncNow.onclick = async () => {
-      if (!dbClient.getStatus().online) {
-        toast('Đang chạy chế độ lưu cục bộ trên trình duyệt.', 'info');
-        return;
-      }
-      if (dbClient.isDirty()) {
-        await dbClient.saveNow(getCurrentFullBundle());
-      } else {
-        await dbClient.checkRemoteVersion();
-        toast('Dữ liệu đang ở phiên bản mới nhất!', 'ok');
-      }
+    btnSyncNow.onclick = () => {
+      const st = dbClient.getStatus();
+      openModal(
+        `
+        <h3 style="margin-top:0">💻 Không gian dữ liệu riêng theo Thiết bị (Device ID)</h3>
+        <div class="alert-box ok" style="margin-bottom:12px">
+          Dữ liệu của máy này được lưu <strong>độc lập hoàn toàn</strong> theo mã thiết bị riêng bên dưới.
+          Thiết bị khác truy cập web sẽ nhận mã thiết bị khác, <strong>không đồng bộ chéo</strong> và <strong>không thể ghi đè</strong> dữ liệu của bạn.
+        </div>
+        <div class="field" style="margin-bottom:12px">
+          <label>Mã thiết bị hiện tại (Device ID)</label>
+          <div style="display:flex;gap:8px">
+            <input type="text" id="dev-id-display" value="${esc(st.deviceId || '')}" readonly style="font-family:monospace;font-weight:700" />
+            <button class="btn btn-outline" id="dev-id-copy">📋 Sao chép</button>
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:12px">
+          <label>Đổi sang mã thiết bị khác (tuỳ chọn — nếu muốn mở dữ liệu đã lưu của một mã máy khác)</label>
+          <div style="display:flex;gap:8px">
+            <input type="text" id="dev-id-switch-inp" placeholder="Nhập mã thiết bị (VD: dev_...)" />
+            <button class="btn btn-primary" id="dev-id-switch-btn">Chuyển mã</button>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:16px">
+          <button class="btn btn-sm btn-outline" id="dev-id-new">✨ Tạo mã thiết bị mới (không gian trống)</button>
+          <button class="btn btn-outline" id="dev-id-close">Đóng</button>
+        </div>
+      `,
+        (box, close) => {
+          box.querySelector('#dev-id-close').onclick = close;
+          box.querySelector('#dev-id-copy').onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(st.deviceId || '');
+              toast('Đã sao chép Mã thiết bị vào bộ nhớ tạm!');
+            } catch {
+              box.querySelector('#dev-id-display').select();
+              document.execCommand('copy');
+              toast('Đã sao chép Mã thiết bị!');
+            }
+          };
+          box.querySelector('#dev-id-switch-btn').onclick = async () => {
+            const targetId = box.querySelector('#dev-id-switch-inp').value.trim();
+            if (!targetId) return toast('Vui lòng nhập Mã thiết bị cần chuyển.', 'warn');
+            try {
+              dbClient.setDeviceId(targetId);
+              const fresh = await dbClient.pullLatestFromServer();
+              if (fresh && (fresh.masterDb || fresh.smartExam || fresh.classicState)) {
+                applyLoadedBundle(fresh);
+              } else {
+                smartCtrl.restoreStateBundle(
+                  {
+                    masterDb: { teachers: [], nextCodeNum: 1, updatedAt: new Date().toISOString() },
+                    smartMeta: null,
+                    smartExam: null,
+                  },
+                  true
+                );
+                smartCtrl.resetCurrentExamOnly();
+              }
+              close();
+              toast(`Đã chuyển sang không gian dữ liệu của mã: ${targetId}`);
+            } catch (err) {
+              toast(err.message || 'Không thể đổi mã thiết bị.', 'err');
+            }
+          };
+          box.querySelector('#dev-id-new').onclick = () => {
+            const newId = dbClient.resetToNewDeviceId();
+            try {
+              localStorage.removeItem(STORAGE_KEY);
+              localStorage.removeItem(MASTER_DB_KEY);
+              localStorage.removeItem(SMART_META_KEY);
+              localStorage.removeItem(SMART_EXAM_KEY);
+            } catch {
+              // ignore
+            }
+            close();
+            toast(`Đã tạo không gian trống mới (${newId}), đang tải lại...`);
+            setTimeout(() => window.location.reload(), 400);
+          };
+        }
+      );
     };
   }
 
@@ -2762,15 +2837,11 @@ async function bootstrap() {
     if (document.visibilityState === 'hidden' && dbClient.isDirty()) flushSaveState();
   });
 
-  // Connect to Database with optimistic concurrency & live multi-device sync
+  // Connect to per-device isolated storage (each deviceId owns its own data, zero cross-device sync)
   const dbInit = await dbClient.init({
     getLocalBundle: getCurrentFullBundle,
     applyLoadedBundle,
     onStatus: renderSyncPill,
-    onRemoteUpdate: (bundle) => {
-      applyLoadedBundle(bundle);
-      toast('🔄 Đã tự động cập nhật dữ liệu mới nhất từ thiết bị khác!', 'info');
-    },
     onConflict: (info) => {
       openSyncConflictModal(info, applyLoadedBundle);
     },
@@ -2779,7 +2850,7 @@ async function bootstrap() {
 
   smartCtrl.render();
   if (dbInit.migrated) {
-    toast('Đã tự động đồng bộ dữ liệu trình duyệt lên hệ thống!', 'ok');
+    toast(`Đã lưu dữ liệu riêng cho thiết bị (${dbClient.getShortDeviceId()})!`, 'ok');
   }
 }
 

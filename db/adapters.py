@@ -127,6 +127,7 @@ TABLE_COLUMNS: Dict[str, Tuple[str, ...]] = {
     ),
     "activity_logs": ("id", "user_name", "role", "action", "detail", "created_at", "updated_at"),
     "sync_metadata": ("sync_key", "last_sync_at", "direction", "status", "summary_json", "updated_at"),
+    "device_states": ("device_id", "revision", "teacher_count", "bundle_json", "created_at", "updated_at"),
 }
 
 TABLE_PRIMARY_KEY: Dict[str, str] = {
@@ -142,6 +143,7 @@ TABLE_PRIMARY_KEY: Dict[str, str] = {
     "exam_history": "id",
     "activity_logs": "id",
     "sync_metadata": "sync_key",
+    "device_states": "device_id",
 }
 
 SYNC_TABLE_ORDER: Tuple[str, ...] = (
@@ -156,6 +158,7 @@ SYNC_TABLE_ORDER: Tuple[str, ...] = (
     "assignment_adjustments",
     "exam_history",
     "activity_logs",
+    "device_states",
 )
 
 _CREATE_TABLE_RE = re.compile(

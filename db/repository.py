@@ -5,11 +5,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from .adapters import DatabaseAdapter, SYNC_TABLE_ORDER, TABLE_COLUMNS, TABLE_PRIMARY_KEY
+
+_DEVICE_ID_CLEAN_RE = re.compile(r"[^A-Za-z0-9._:-]+")
+
+
+def sanitize_device_id(raw: Any) -> str:
+    s = _DEVICE_ID_CLEAN_RE.sub("", str(raw or "").strip())
+    return s[:96]
 
 
 class StateConflictError(Exception):
@@ -83,6 +91,155 @@ class ExamRepository:
                 ("state_updated_at", _jdump(now), now),
             ],
         )
+
+    # ------------------------------------------------------------------
+    # PER-DEVICE ISOLATED STATE STORAGE (device_states table)
+    # Each device_id owns its own independent data row; Device A never
+    # reads or overwrites Device B's data.
+    # ------------------------------------------------------------------
+    def get_device_revision_info(self, device_id: str) -> Dict[str, Any]:
+        did = sanitize_device_id(device_id)
+        if not did:
+            return self.get_revision_info()
+        row = self.primary.query_one(
+            "SELECT device_id, revision, teacher_count, updated_at FROM device_states WHERE device_id = ?",
+            (did,),
+        )
+        if not row:
+            return {"deviceId": did, "revision": 0, "updatedAt": "", "teacherCount": 0}
+        return {
+            "deviceId": did,
+            "revision": int(row.get("revision") or 0),
+            "updatedAt": str(row.get("updated_at") or ""),
+            "teacherCount": int(row.get("teacher_count") or 0),
+        }
+
+    def load_device_bundle(self, device_id: str) -> Dict[str, Any]:
+        did = sanitize_device_id(device_id)
+        if not did:
+            return self.load_full_bundle()
+        row = self.primary.query_one(
+            "SELECT device_id, revision, teacher_count, bundle_json, updated_at FROM device_states WHERE device_id = ?",
+            (did,),
+        )
+        if not row:
+            return {
+                "deviceId": did,
+                "revision": 0,
+                "updatedAt": "",
+                "masterDb": None,
+                "smartMeta": None,
+                "smartExam": None,
+                "classicState": None,
+                "dbInfo": {
+                    "primaryDialect": self.primary.dialect,
+                    "secondaryDialect": self.secondary.dialect if self.secondary else None,
+                    "counts": self.primary.get_table_counts(),
+                },
+            }
+        parsed = _jload(row.get("bundle_json"), {})
+        if not isinstance(parsed, dict):
+            parsed = {}
+        return {
+            "deviceId": did,
+            "revision": int(row.get("revision") or 0),
+            "updatedAt": str(row.get("updated_at") or ""),
+            "masterDb": parsed.get("masterDb"),
+            "smartMeta": parsed.get("smartMeta"),
+            "smartExam": parsed.get("smartExam"),
+            "classicState": parsed.get("classicState"),
+            "dbInfo": {
+                "primaryDialect": self.primary.dialect,
+                "secondaryDialect": self.secondary.dialect if self.secondary else None,
+                "counts": self.primary.get_table_counts(),
+            },
+        }
+
+    def save_device_bundle(
+        self,
+        device_id: str,
+        bundle: Dict[str, Any],
+        base_revision: Optional[int] = None,
+        force: bool = False,
+        explicit_reset: bool = False,
+    ) -> Dict[str, Any]:
+        did = sanitize_device_id(device_id)
+        if not did:
+            return self.save_full_bundle(
+                bundle,
+                base_revision=base_revision,
+                force=force,
+                explicit_reset=explicit_reset,
+            )
+        with self._write_lock:
+            existing = self.primary.query_one(
+                "SELECT revision, teacher_count, created_at, updated_at FROM device_states WHERE device_id = ?",
+                (did,),
+            )
+            cur_rev = int(existing.get("revision") or 0) if existing else 0
+            cur_teachers = int(existing.get("teacher_count") or 0) if existing else 0
+            created_at = str(existing.get("created_at") or "") if existing else ""
+            cur_updated_at = str(existing.get("updated_at") or "") if existing else ""
+
+            incoming_teachers = (bundle.get("masterDb") or {}).get("teachers") or []
+            if not force and not explicit_reset and cur_teachers > 0 and len(incoming_teachers) == 0:
+                raise StateConflictError(
+                    "EMPTY_OVERWRITE",
+                    cur_rev,
+                    cur_updated_at,
+                    self.load_device_bundle(did),
+                )
+
+            if not force and base_revision is not None:
+                try:
+                    req_rev = int(base_revision)
+                except (TypeError, ValueError):
+                    req_rev = -1
+                if req_rev < cur_rev:
+                    raise StateConflictError(
+                        "REVISION_CONFLICT",
+                        cur_rev,
+                        cur_updated_at,
+                        self.load_device_bundle(did),
+                    )
+
+            new_rev = cur_rev + 1
+            now = _now_iso()
+            stored_payload = {
+                "masterDb": bundle.get("masterDb"),
+                "smartMeta": bundle.get("smartMeta"),
+                "smartExam": bundle.get("smartExam"),
+                "classicState": bundle.get("classicState"),
+            }
+            row_tuple = (
+                did,
+                new_rev,
+                len(incoming_teachers),
+                _jdump(stored_payload),
+                created_at or now,
+                now,
+            )
+            self.primary.upsert_rows("device_states", TABLE_COLUMNS["device_states"], "device_id", [row_tuple])
+            secondary_ok = True
+            secondary_err = ""
+            if self.secondary is not None:
+                try:
+                    self.secondary.upsert_rows("device_states", TABLE_COLUMNS["device_states"], "device_id", [row_tuple])
+                except Exception as exc:
+                    secondary_ok = False
+                    secondary_err = str(exc)
+
+            return {
+                "deviceId": did,
+                "savedAt": now,
+                "revision": new_rev,
+                "teacherCount": len(incoming_teachers),
+                "primaryDialect": self.primary.dialect,
+                "secondaryDialect": self.secondary.dialect if self.secondary else None,
+                "secondaryOk": secondary_ok,
+                "secondaryError": secondary_err,
+                "counts": self.primary.get_table_counts(),
+            }
 
     # ------------------------------------------------------------------
     # BUNDLE LOAD (12 normalized tables -> masterDb, smartMeta, smartExam, classicState)

@@ -180,3 +180,13 @@ CREATE TABLE IF NOT EXISTS sync_metadata (
   updated_at VARCHAR(40) NOT NULL,
   PRIMARY KEY (sync_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS device_states (
+  device_id VARCHAR(128) NOT NULL,
+  revision INT NOT NULL DEFAULT 0,
+  teacher_count INT NOT NULL DEFAULT 0,
+  bundle_json LONGTEXT NOT NULL,
+  created_at VARCHAR(40) NOT NULL,
+  updated_at VARCHAR(40) NOT NULL,
+  PRIMARY KEY (device_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
