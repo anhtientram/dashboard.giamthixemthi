@@ -2547,67 +2547,6 @@ function syncSmartToClassicCouncil(smartExam, masterDb) {
   smartCtrl.goToStep(6);
 }
 
-function openSyncConflictModal(conflictInfo, applyLoadedBundle) {
-  const serverTeachersCount = conflictInfo.serverBundle?.masterDb?.teachers?.length ?? 0;
-  const localTeachersCount = smartCtrl?.getStateBundle()?.masterDb?.teachers?.length ?? 0;
-  const isEmptyWarn = conflictInfo.reason === 'EMPTY_OVERWRITE';
-
-  openModal(
-    `
-    <h3 style="margin-top:0;color:#b45309">⚠️ Phát hiện cập nhật mới từ thiết bị khác</h3>
-    <p style="font-size:13.5px;color:#334155;line-height:1.55">
-      ${
-        isEmptyWarn
-          ? `Hệ thống đã <strong>chặn ghi đè danh sách trống</strong> để bảo vệ <strong>${serverTeachersCount} giáo viên</strong> đang có trên máy chủ.`
-          : `Một thiết bị khác vừa lưu phiên bản mới hơn (Phiên bản <strong>#${conflictInfo.serverRevision}</strong> · <strong>${serverTeachersCount} GV</strong>). Máy của bạn hiện đang có <strong>${localTeachersCount} GV</strong> chưa đồng bộ.`
-      }
-    </p>
-    <p style="font-size:13px;color:#475569;margin-bottom:14px">Vui lòng chọn cách xử lý an toàn:</p>
-    <div style="display:flex;flex-direction:column;gap:8px">
-      <button class="btn btn-primary" id="cf-merge">🔀 Gộp danh sách GV cả 2 máy (Giữ đủ dữ liệu hai bên — Khuyến nghị)</button>
-      <button class="btn btn-success" id="cf-pull">📥 Tải bản mới nhất từ máy chủ (${serverTeachersCount} GV)</button>
-      <button class="btn btn-outline" id="cf-force">⬆️ Giữ nguyên bản máy tôi và lưu đè lên máy chủ</button>
-    </div>
-  `,
-    (box, close) => {
-      box.querySelector('#cf-pull').onclick = async () => {
-        if (conflictInfo.serverBundle) {
-          applyLoadedBundle(conflictInfo.serverBundle);
-          dbClient.acceptServerRevision(conflictInfo.serverRevision);
-        } else {
-          const fresh = await dbClient.pullLatestFromServer();
-          if (fresh) applyLoadedBundle(fresh);
-        }
-        close();
-        toast('Đã tải bản dữ liệu mới nhất từ máy chủ!', 'ok');
-      };
-
-      box.querySelector('#cf-merge').onclick = async () => {
-        if (conflictInfo.serverBundle) {
-          const total = smartCtrl.mergeWithServerBundle(conflictInfo.serverBundle);
-          dbClient.acceptServerRevision(conflictInfo.serverRevision);
-          const res = await dbClient.saveNow(getCurrentFullBundle(), { force: true });
-          close();
-          if (res && !res.conflict) {
-            toast(`Đã gộp an toàn và đồng bộ thành công (${total} giáo viên)!`, 'ok');
-          }
-        } else {
-          close();
-        }
-      };
-
-      box.querySelector('#cf-force').onclick = async () => {
-        dbClient.acceptServerRevision(conflictInfo.serverRevision);
-        const res = await dbClient.saveNow(getCurrentFullBundle(), { force: true, explicitReset: localTeachersCount === 0 });
-        close();
-        if (res && !res.conflict) {
-          toast('Đã lưu bản dữ liệu trên máy bạn lên máy chủ.', 'ok');
-        }
-      };
-    }
-  );
-}
-
 async function bootstrap() {
   state = loadState();
 
@@ -2842,14 +2781,11 @@ async function bootstrap() {
     if (document.visibilityState === 'hidden' && dbClient.isDirty()) flushSaveState();
   });
 
-  // Connect to per-device isolated storage (each deviceId owns its own data, zero cross-device sync)
+  // Connect to per-device isolated storage (each deviceId owns its own data, zero cross-device sync or conflict popups)
   const dbInit = await dbClient.init({
     getLocalBundle: getCurrentFullBundle,
     applyLoadedBundle,
     onStatus: renderSyncPill,
-    onConflict: (info) => {
-      openSyncConflictModal(info, applyLoadedBundle);
-    },
   });
   renderSyncPill(dbClient.getStatus());
 

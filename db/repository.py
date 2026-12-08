@@ -190,19 +190,6 @@ class ExamRepository:
                     self.load_device_bundle(did),
                 )
 
-            if not force and base_revision is not None:
-                try:
-                    req_rev = int(base_revision)
-                except (TypeError, ValueError):
-                    req_rev = -1
-                if req_rev < cur_rev:
-                    raise StateConflictError(
-                        "REVISION_CONFLICT",
-                        cur_rev,
-                        cur_updated_at,
-                        self.load_device_bundle(did),
-                    )
-
             new_rev = cur_rev + 1
             now = _now_iso()
             stored_payload = {

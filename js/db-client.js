@@ -185,20 +185,14 @@ export function createDbClient() {
       inFlightSave = null;
 
       if (status === 409 && data?.conflict) {
-        dirty = true;
-        conflictActive = true;
-        lastError = 'Phát hiện phiên bản mới hơn trên cùng mã thiết bị';
+        // Silently sync revision for this device without popping up any conflict modal
+        currentRevision = Number(data.serverRevision || currentRevision);
+        dirty = false;
+        pendingExplicitReset = false;
+        conflictActive = false;
+        lastError = '';
         notifyStatus();
-        if (onConflictCb) {
-          onConflictCb({
-            reason: data.reason || 'REVISION_CONFLICT',
-            serverRevision: Number(data.serverRevision || currentRevision),
-            serverUpdatedAt: data.serverUpdatedAt || '',
-            serverBundle: data.bundle || null,
-            localBundle: bundle,
-          });
-        }
-        return { conflict: true, ...data };
+        return { skipped: true, ...data };
       }
 
       if (!ok || data.ok === false) {
