@@ -7,3 +7,12 @@ Thumbs.db
 *.pdf
 *.zip
 *.json
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+__pycache__/
+*.pyc
+*.pyo
+*.sql.bak

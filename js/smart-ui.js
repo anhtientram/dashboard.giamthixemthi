@@ -86,6 +86,15 @@ export function createSmartController(bridge) {
   let logFilter = '';
   let teacherLookupQuery = '';
   let _searchDebounce = null;
+  let remoteWasmerUrl = '';
+  let remoteWasmerToken = '';
+  try {
+    const savedSyncCfg = JSON.parse(localStorage.getItem('xep_giam_thi_wasmer_sync_cfg') || '{}');
+    remoteWasmerUrl = savedSyncCfg.url || '';
+    remoteWasmerToken = savedSyncCfg.token || '';
+  } catch {
+    // ignore
+  }
 
   const esc = bridge.esc;
   const toast = bridge.toast;
@@ -93,11 +102,14 @@ export function createSmartController(bridge) {
   const closeModal = bridge.closeModal;
   const downloadBlob = bridge.downloadBlob;
 
-  function persistAll() {
+  function persistAll(skipRemote = false) {
     saveMasterDb(masterDb);
     saveSmartMeta(smartMeta);
     saveSmartExam(smartExam);
     bridge.onMasterTeachersUpdated(masterDb.teachers);
+    if (!skipRemote && bridge.onSmartStateMutated) {
+      bridge.onSmartStateMutated();
+    }
   }
 
   function logAndSave(action, detail = '') {
@@ -711,12 +723,14 @@ export function createSmartController(bridge) {
           bridge.syncOrgHeaderFromSmart(smartExam.examInfo);
         }
         saveSmartExam(smartExam);
+        if (bridge.onSmartStateMutated) bridge.onSmartStateMutated();
       };
     });
     main.querySelectorAll('.s2-fc').forEach((inp) => {
       inp.oninput = () => {
         smartExam.formConfig[inp.dataset.k] = inp.value;
         saveSmartExam(smartExam);
+        if (bridge.onSmartStateMutated) bridge.onSmartStateMutated();
       };
     });
 
@@ -994,6 +1008,7 @@ export function createSmartController(bridge) {
       gKeyInp.onchange = () => {
         smartMeta.aiSettings.geminiApiKey = gKeyInp.value.trim();
         saveSmartMeta(smartMeta);
+        if (bridge.onSmartStateMutated) bridge.onSmartStateMutated();
       };
     }
 
@@ -1458,6 +1473,7 @@ export function createSmartController(bridge) {
         if (Number.isFinite(val) && val > 0) row.periodsByCol[colKey] = val;
         else delete row.periodsByCol[colKey];
         saveSmartExam(smartExam);
+        if (bridge.onSmartStateMutated) bridge.onSmartStateMutated();
       };
     });
 
@@ -1468,6 +1484,7 @@ export function createSmartController(bridge) {
         el.onchange = () => {
           fc[key] = isInt ? Number(el.value) : el.value;
           saveSmartExam(smartExam);
+          if (bridge.onSmartStateMutated) bridge.onSmartStateMutated();
         };
       }
     };
@@ -2564,7 +2581,89 @@ export function createSmartController(bridge) {
       (l) => !logFilter.trim() || normalizeViName(`${l.action} ${l.detail} ${l.user}`).includes(normalizeViName(logFilter))
     );
 
+    const dbStatus = bridge.dbClient ? bridge.dbClient.getStatus() : { online: false };
+    const dbCounts = dbStatus.counts || {};
+    const tableDefs = [
+      ['teachers', 'Giáo viên gốc'],
+      ['exams', 'Kỳ thi'],
+      ['exam_shifts', 'Ca thi'],
+      ['shift_assignments', 'Phân công ca'],
+      ['council_templates', 'Mẫu Hội đồng'],
+      ['matrix_templates', 'Mẫu Ma trận'],
+      ['assignment_plans', 'Phương án'],
+      ['assignment_adjustments', 'Điều chỉnh'],
+      ['exam_history', 'Hồ sơ Lịch sử'],
+      ['activity_logs', 'Nhật ký'],
+      ['app_settings', 'Cấu hình'],
+      ['sync_metadata', 'Lịch sử đồng bộ'],
+    ];
+
     main.innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">🗄️ Quản trị Cơ sở dữ liệu (12 Bảng chuẩn hoá — SQLite + MySQL Wasmer)</h2>
+            <p class="card-desc">
+              Chế độ hiện tại: <strong>${esc(dbStatus.badgeText || '💾 Trình duyệt')}</strong>
+              ${dbStatus.sqlitePath ? ` · File SQLite: <code>${esc(dbStatus.sqlitePath)}</code>` : ''}
+              ${dbStatus.lastSavedAt ? ` · Lưu DB gần nhất: ${esc(formatDateTimeVi(dbStatus.lastSavedAt))}` : ''}
+            </p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-sm btn-outline" id="s7-db-refresh" ${dbStatus.online ? '' : 'disabled'}>🔄 Làm mới DB</button>
+            <button class="btn btn-sm btn-success" id="s7-db-dl-sqlite" ${dbStatus.online ? '' : 'disabled'}>⬇ Tải file SQLite (.db)</button>
+            <button class="btn btn-sm btn-outline" id="s7-db-dump-mysql" ${dbStatus.online ? '' : 'disabled'}>⬇ Xuất SQL (MySQL)</button>
+            <button class="btn btn-sm btn-outline" id="s7-db-dump-sqlite" ${dbStatus.online ? '' : 'disabled'}>⬇ Xuất SQL (SQLite)</button>
+          </div>
+        </div>
+
+        ${
+          !dbStatus.online
+            ? `<div class="alert-box warn">⚠️ Ứng dụng đang mở ở chế độ web tĩnh (chỉ dùng <code>localStorage</code> trình duyệt). Để bật SQLite &amp; MySQL thật, hãy chạy <code>python3 server.py</code> (hoặc nhấp đúp <code>chay_ung_dung.command</code>) hay deploy lên <strong>Wasmer Edge</strong> kèm MySQL.</div>`
+            : `
+              <div class="kpi-grid">
+                ${tableDefs
+                  .map(
+                    ([tbl, lbl]) => `
+                  <div class="kpi-card">
+                    <div class="kpi-label">${esc(lbl)} (<code>${esc(tbl)}</code>)</div>
+                    <div class="kpi-val">${dbCounts[tbl] ?? 0}</div>
+                  </div>
+                `
+                  )
+                  .join('')}
+              </div>
+
+              <div class="grid-2" style="margin-top:12px">
+                <div class="chart-card">
+                  <h4 style="margin:0 0 8px">🔄 Đồng bộ Trực tiếp SQLite ↔ MySQL (khi chạy Dual Mode / Wasmer)</h4>
+                  <p style="font-size:12.5px;color:#475569;margin:0 0 10px">
+                    Trạng thái MySQL env: ${dbStatus.hasMysqlEnv ? '<span class="badge badge-green">Đã cấu hình DB_HOST/DB_NAME</span>' : '<span class="badge badge-gray">Chưa cấu hình DB_HOST trên máy này</span>'}
+                  </p>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap">
+                    <button class="btn btn-xs btn-primary s7-direct-sync" data-dir="bidirectional" ${dbStatus.hasMysqlEnv ? '' : 'disabled'}>🔄 Đồng bộ 2 chiều</button>
+                    <button class="btn btn-xs btn-outline s7-direct-sync" data-dir="push_to_mysql" ${dbStatus.hasMysqlEnv ? '' : 'disabled'}>⬆️ SQLite → MySQL</button>
+                    <button class="btn btn-xs btn-outline s7-direct-sync" data-dir="pull_to_sqlite" ${dbStatus.hasMysqlEnv ? '' : 'disabled'}>⬇️ MySQL → SQLite</button>
+                  </div>
+                </div>
+
+                <div class="chart-card">
+                  <h4 style="margin:0 0 8px">☁️ Đồng bộ Máy trường (SQLite) ↔ Server Wasmer Edge (MySQL)</h4>
+                  <div class="form-grid" style="margin-bottom:8px">
+                    <div class="field"><label>URL Wasmer Edge (hoặc server khác)</label><input type="text" id="s7-wasmer-url" value="${esc(remoteWasmerUrl)}" placeholder="https://your-app.wasmer.app" /></div>
+                    <div class="field"><label>SYNC_TOKEN (bảo mật nếu có đặt)</label><input type="password" id="s7-wasmer-token" value="${esc(remoteWasmerToken)}" placeholder="Để trống nếu không đặt token" /></div>
+                  </div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap">
+                    <button class="btn btn-xs btn-primary s7-remote-sync" data-dir="bidirectional">🔄 Đồng bộ 2 chiều</button>
+                    <button class="btn btn-xs btn-outline s7-remote-sync" data-dir="push">⬆️ Đẩy SQLite → Wasmer</button>
+                    <button class="btn btn-xs btn-outline s7-remote-sync" data-dir="pull">⬇️ Kéo Wasmer → SQLite</button>
+                  </div>
+                </div>
+              </div>
+            `
+        }
+      </div>
+
       <div class="grid-2">
         <div class="card">
           <div class="card-header">
@@ -2703,6 +2802,7 @@ export function createSmartController(bridge) {
     document.getElementById('s7-username').onchange = (e) => {
       smartMeta.auth.userName = e.target.value.trim() || ROLES[smartMeta.auth.role]?.label;
       saveSmartMeta(smartMeta);
+      if (bridge.onSmartStateMutated) bridge.onSmartStateMutated();
     };
 
     document.getElementById('s7-pin').onchange = (e) => {
@@ -2786,16 +2886,97 @@ export function createSmartController(bridge) {
       smartStep = 6;
       render();
     };
+
+    if (bridge.dbClient && dbStatus.online) {
+      document.getElementById('s7-db-refresh').onclick = async () => {
+        try {
+          await bridge.dbClient.refreshStats();
+          render();
+          toast('Đã cập nhật số liệu mới nhất từ Database.');
+        } catch (err) {
+          toast(err.message || 'Lỗi tải thống kê DB.', 'err');
+        }
+      };
+
+      document.getElementById('s7-db-dl-sqlite').onclick = () => {
+        window.open(bridge.dbClient.getDownloadSqliteUrl(), '_blank');
+      };
+      document.getElementById('s7-db-dump-mysql').onclick = () => {
+        window.open(bridge.dbClient.getDumpSqlUrl('mysql'), '_blank');
+      };
+      document.getElementById('s7-db-dump-sqlite').onclick = () => {
+        window.open(bridge.dbClient.getDumpSqlUrl('sqlite'), '_blank');
+      };
+
+      main.querySelectorAll('.s7-direct-sync').forEach((btn) => {
+        btn.onclick = async () => {
+          try {
+            const res = await bridge.dbClient.syncDirect(btn.dataset.dir);
+            logAndSave('Đồng bộ SQLite ↔ MySQL', btn.dataset.dir);
+            render();
+            toast(`Đã đồng bộ xong (${btn.dataset.dir}): ${JSON.stringify(res.summary?.mysqlTotalRows ?? '')}`);
+          } catch (err) {
+            toast(err.message || 'Lỗi đồng bộ trực tiếp.', 'err');
+          }
+        };
+      });
+
+      const saveWasmerCfg = () => {
+        remoteWasmerUrl = document.getElementById('s7-wasmer-url').value.trim();
+        remoteWasmerToken = document.getElementById('s7-wasmer-token').value;
+        try {
+          localStorage.setItem('xep_giam_thi_wasmer_sync_cfg', JSON.stringify({ url: remoteWasmerUrl, token: remoteWasmerToken }));
+        } catch {
+          // ignore
+        }
+      };
+      document.getElementById('s7-wasmer-url').onchange = saveWasmerCfg;
+      document.getElementById('s7-wasmer-token').onchange = saveWasmerCfg;
+
+      main.querySelectorAll('.s7-remote-sync').forEach((btn) => {
+        btn.onclick = async () => {
+          saveWasmerCfg();
+          if (!remoteWasmerUrl) {
+            toast('Vui lòng nhập URL ứng dụng Wasmer Edge.', 'warn');
+            return;
+          }
+          try {
+            btn.disabled = true;
+            const res = await bridge.dbClient.syncRemoteWasmer({
+              remoteUrl: remoteWasmerUrl,
+              syncToken: remoteWasmerToken,
+              direction: btn.dataset.dir,
+            });
+            if (res.bundle && btn.dataset.dir !== 'push') {
+              if (res.bundle.masterDb && Array.isArray(res.bundle.masterDb.teachers)) masterDb = res.bundle.masterDb;
+              if (res.bundle.smartMeta) smartMeta = res.bundle.smartMeta;
+              if (res.bundle.smartExam) smartExam = res.bundle.smartExam;
+              persistAll(true);
+            }
+            logAndSave('Đồng bộ Wasmer Edge', `${btn.dataset.dir} → ${remoteWasmerUrl}`);
+            render();
+            toast('Đã đồng bộ thành công với Wasmer Edge!');
+          } catch (err) {
+            btn.disabled = false;
+            toast(err.message || 'Lỗi đồng bộ với Wasmer.', 'err');
+          }
+        };
+      });
+    }
   }
 
   return {
     render,
+    goToStep: (stepNum) => {
+      smartStep = Math.max(1, Math.min(7, Number(stepNum) || 1));
+      render();
+    },
     getStateBundle: () => ({ masterDb, smartMeta, smartExam }),
-    restoreStateBundle: ({ masterDb: mDb, smartMeta: sMeta, smartExam: sExam }) => {
+    restoreStateBundle: ({ masterDb: mDb, smartMeta: sMeta, smartExam: sExam }, skipRemoteSave = false) => {
       if (mDb && Array.isArray(mDb.teachers)) masterDb = mDb;
       if (sMeta && typeof sMeta === 'object') smartMeta = sMeta;
       if (sExam && typeof sExam === 'object') smartExam = sExam;
-      persistAll();
+      persistAll(skipRemoteSave);
       render();
     },
     syncMasterFromClassic: (teachers) => {

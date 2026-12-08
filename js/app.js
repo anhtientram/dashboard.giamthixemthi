@@ -30,6 +30,7 @@ import {
   getSessionActiveRooms,
   scheduleCouncil,
 } from './scheduler.js';
+import { createDbClient } from './db-client.js';
 import { createSmartController } from './smart-ui.js';
 import { buildFullSmartBackupPayload } from './store-smart.js';
 import {
@@ -46,6 +47,7 @@ const STORAGE_KEY = 'xep_giam_thi_v1_state';
 let state = null;
 let appMode = 'smart'; // 'smart' | 'classic'
 let smartCtrl = null;
+const dbClient = createDbClient();
 let currentStep = 1;
 let teacherSearch = '';
 let teacherSubjFilter = 'ALL';
@@ -161,6 +163,16 @@ function loadState() {
   return demo;
 }
 
+function getCurrentFullBundle() {
+  const b = smartCtrl ? smartCtrl.getStateBundle() : { masterDb: null, smartMeta: null, smartExam: null };
+  return {
+    classicState: state,
+    masterDb: b.masterDb,
+    smartMeta: b.smartMeta,
+    smartExam: b.smartExam,
+  };
+}
+
 function flushSaveState() {
   if (_saveTimer) {
     clearTimeout(_saveTimer);
@@ -171,6 +183,7 @@ function flushSaveState() {
   } catch (e) {
     console.warn('Could not persist state:', e);
   }
+  dbClient.flushKeepalive(getCurrentFullBundle);
 }
 
 function saveState(immediate = false) {
@@ -187,6 +200,7 @@ function saveState(immediate = false) {
       console.warn('Could not persist state:', e);
     }
   }, 280);
+  dbClient.scheduleSave(getCurrentFullBundle);
 }
 
 function getActiveCouncil() {
@@ -2442,7 +2456,7 @@ function syncSmartToClassicCouncil(smartExam, masterDb) {
   toast('Đã đồng bộ kết quả Lọc thông minh sang 5 Mẫu Quyết định (1A, 1B, 2, 3, 4)!');
 }
 
-function bootstrap() {
+async function bootstrap() {
   state = loadState();
 
   smartCtrl = createSmartController({
@@ -2452,6 +2466,8 @@ function bootstrap() {
     closeModal,
     downloadBlob,
     generateBlankTeacherTemplateXlsx,
+    dbClient,
+    onSmartStateMutated: () => dbClient.scheduleSave(getCurrentFullBundle),
     getAppMeta: () => state.appMeta,
     syncOrgHeaderFromSmart: (info) => {
       state.appMeta.orgLine1 = info.orgLine1 ?? state.appMeta.orgLine1;
@@ -2479,6 +2495,16 @@ function bootstrap() {
     },
     syncSmartToClassicCouncil,
   });
+
+  const renderDbBadge = (status) => {
+    const el = document.getElementById('db-badge-text');
+    if (el && status) el.textContent = status.badgeText || '💾 Trình duyệt';
+  };
+
+  document.getElementById('btn-db-status').onclick = () => {
+    switchAppMode('smart');
+    smartCtrl.goToStep(7);
+  };
 
   document.getElementById('mode-btn-smart').onclick = () => switchAppMode('smart');
   document.getElementById('mode-btn-classic').onclick = () => switchAppMode('classic');
@@ -2596,7 +2622,36 @@ function bootstrap() {
     if (document.visibilityState === 'hidden') flushSaveState();
   });
 
+  // Connect to Database (SQLite/MySQL) & auto-migrate localStorage if DB is fresh
+  const dbInit = await dbClient.init({
+    getLocalBundle: getCurrentFullBundle,
+    applyLoadedBundle: (bundle) => {
+      if (bundle.classicState && Array.isArray(bundle.classicState.councils) && bundle.classicState.councils.length > 0) {
+        state = bundle.classicState;
+        if (!state.rules) state.rules = { ...DEFAULT_RULES };
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        } catch {
+          // ignore
+        }
+      }
+      smartCtrl.restoreStateBundle(
+        {
+          masterDb: bundle.masterDb,
+          smartMeta: bundle.smartMeta,
+          smartExam: bundle.smartExam,
+        },
+        true
+      );
+    },
+    onStatus: renderDbBadge,
+  });
+  renderDbBadge(dbClient.getStatus());
+
   switchAppMode('smart');
+  if (dbInit.migrated) {
+    toast('Đã tự động chuyển toàn bộ dữ liệu trình duyệt sang Cơ sở dữ liệu (SQLite/MySQL)!', 'ok');
+  }
 }
 
 bootstrap();

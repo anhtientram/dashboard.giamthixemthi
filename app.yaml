@@ -1,0 +1,14 @@
+kind: wasmer.io/App.v0
+name: xep-giam-thi-smart
+package: .
+capabilities:
+  database:
+    engine: mysql
+env:
+  PYTHONUNBUFFERED: "1"
+  PYTHONEXECUTABLE: /bin/python
+  PYTHONPATH: /app
+  DB_MODE: dual
+  SQLITE_PATH: /tmp/giam_thi.db
+cli_args:
+  - /app/server.py
