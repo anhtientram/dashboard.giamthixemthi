@@ -49,9 +49,11 @@ let activeSessionTabId = null;
 let scheduleSubTab = 'rooms'; // 'rooms' | 'teachers'
 let swapSelection = null; // { sessionId, roomId, role }
 let previewDocType = 'f1a';
-let previewSessionFilter = 'ALL';
+let previewSessionFilter = null;
 let seedCounter = 1001;
 let selectedRoomIds = new Set();
+let _saveTimer = null;
+let _searchTimer = null;
 
 // ============================================================================
 // INITIALIZATION & PERSISTENCE
@@ -134,6 +136,16 @@ function loadState() {
         if (parsed.appMeta.excludedRoomNumbers === undefined) {
           parsed.appMeta.excludedRoomNumbers = '13';
         }
+        // Migrate legacy single shortOrgName edit into orgLine2/orgLine3
+        if (
+          parsed.appMeta.shortOrgName &&
+          parsed.appMeta.shortOrgName !== 'TRUNG TÂM GDNN-GDTX QUẬN 12' &&
+          (parsed.appMeta.orgLine2 === undefined ||
+            parsed.appMeta.orgLine2 === 'TRUNG TÂM GIÁO DỤC NGHỀ NGHIỆP')
+        ) {
+          parsed.appMeta.orgLine2 = parsed.appMeta.shortOrgName;
+          parsed.appMeta.orgLine3 = '';
+        }
         return parsed;
       }
     }
@@ -145,12 +157,32 @@ function loadState() {
   return demo;
 }
 
-function saveState() {
+function flushSaveState() {
+  if (_saveTimer) {
+    clearTimeout(_saveTimer);
+    _saveTimer = null;
+  }
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch (e) {
     console.warn('Could not persist state:', e);
   }
+}
+
+function saveState(immediate = false) {
+  if (immediate) {
+    flushSaveState();
+    return;
+  }
+  if (_saveTimer) clearTimeout(_saveTimer);
+  _saveTimer = setTimeout(() => {
+    _saveTimer = null;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch (e) {
+      console.warn('Could not persist state:', e);
+    }
+  }, 280);
 }
 
 function getActiveCouncil() {
@@ -218,11 +250,20 @@ function render() {
   }
 
   const main = document.getElementById('main-content');
+  const prevScrolls = Array.from(main.querySelectorAll('.table-wrap')).map((el) => el.scrollTop);
+
   if (currentStep === 1) renderStep1(main, council);
   else if (currentStep === 2) renderStep2(main, council);
   else if (currentStep === 3) renderStep3(main, council);
   else if (currentStep === 4) renderStep4(main, council);
   else if (currentStep === 5) renderStep5(main, council);
+
+  if (prevScrolls.length > 0) {
+    const newWraps = main.querySelectorAll('.table-wrap');
+    newWraps.forEach((el, idx) => {
+      if (prevScrolls[idx]) el.scrollTop = prevScrolls[idx];
+    });
+  }
 }
 
 function renderCouncilTabs() {
@@ -240,6 +281,7 @@ function renderCouncilTabs() {
     btn.onclick = () => {
       state.activeCouncilId = btn.dataset.cid;
       activeSessionTabId = null;
+      previewSessionFilter = null;
       swapSelection = null;
       selectedRoomIds.clear();
       render();
@@ -256,12 +298,8 @@ function renderStepper() {
 // ============================================================================
 // STEP 1: THÔNG TIN KỲ THI & DANH SÁCH GIÁO VIÊN
 // ============================================================================
-function renderStep1(main, council) {
-  const subjectsSet = Array.from(new Set(council.teachers.map((t) => t.subject).filter(Boolean))).sort((a, b) =>
-    a.localeCompare(b, 'vi')
-  );
-
-  const filteredTeachers = council.teachers.filter((t) => {
+function getFilteredTeachers(council) {
+  return council.teachers.filter((t) => {
     if (teacherSubjFilter !== 'ALL' && t.subject !== teacherSubjFilter) return false;
     if (teacherSearch.trim()) {
       const q = stripAccentsUpper(teacherSearch);
@@ -270,16 +308,119 @@ function renderStep1(main, council) {
     }
     return true;
   });
+}
 
-  const weakCount = council.teachers.filter((t) => t.healthLimited).length;
+function renderTeacherRowsHtml(council, filteredTeachers) {
+  if (filteredTeachers.length === 0) {
+    return `<tr><td colspan="8" class="c" style="padding:20px;color:#64748b">Chưa có giáo viên nào. Hãy tải file Excel hoặc bấm "+ Thêm Giáo viên".</td></tr>`;
+  }
   const roomNameMap = new Map(council.rooms.map((r) => [r.id, r.name]));
+  return filteredTeachers
+    .map((t, idx) => {
+      const allowedLabels = (t.allowedRooms || [])
+        .map((rid) => roomNameMap.get(rid))
+        .filter(Boolean);
+      return `<tr>
+        <td class="c">${idx + 1}</td>
+        <td><input type="text" class="gv-edit" data-id="${t.id}" data-field="ho" value="${esc(t.ho)}" /></td>
+        <td><input type="text" class="gv-edit" data-id="${t.id}" data-field="ten" value="${esc(t.ten)}" style="font-weight:700" /></td>
+        <td><input type="text" class="gv-edit" data-id="${t.id}" data-field="subject" value="${esc(t.subject)}" /></td>
+        <td class="c">
+          <label style="cursor:pointer;display:inline-flex;align-items:center;gap:4px">
+            <input type="checkbox" class="gv-health-toggle" data-id="${t.id}" ${t.healthLimited ? 'checked' : ''} />
+            ${t.healthLimited ? '<span class="badge badge-danger">❤️ Yếu</span>' : '<span class="badge badge-gray">Bình thường</span>'}
+          </label>
+        </td>
+        <td>
+          ${
+            t.healthLimited
+              ? `<button class="btn btn-xs btn-outline btn-pick-rooms" data-id="${t.id}">
+                  ${allowedLabels.length ? `📍 ${esc(allowedLabels.join(', '))}` : '📍 Chọn phòng ưu tiên'}
+                </button>`
+              : '<span style="color:#94a3b8;font-size:12px">—</span>'
+          }
+        </td>
+        <td><input type="text" class="gv-edit" data-id="${t.id}" data-field="note" value="${esc(t.note || '')}" placeholder="Ghi chú..." /></td>
+        <td class="c">
+          <button class="btn btn-xs btn-ghost-danger btn-del-gv" data-id="${t.id}">Xoá</button>
+        </td>
+      </tr>`;
+    })
+    .join('');
+}
+
+function bindTeacherRowEvents(tbody, council) {
+  tbody.querySelectorAll('.gv-edit').forEach((inp) => {
+    inp.onchange = () => {
+      const t = council.teachers.find((x) => x.id === inp.dataset.id);
+      if (!t) return;
+      const val = inp.value.trim();
+      t[inp.dataset.field] = inp.dataset.field === 'ten' ? val.toUpperCase() : val;
+      saveState();
+    };
+  });
+
+  tbody.querySelectorAll('.gv-health-toggle').forEach((chk) => {
+    chk.onchange = () => {
+      const t = council.teachers.find((x) => x.id === chk.dataset.id);
+      if (!t) return;
+      t.healthLimited = chk.checked;
+      if (t.healthLimited && (!t.allowedRooms || t.allowedRooms.length === 0)) {
+        t.allowedRooms = council.rooms.filter((r) => r.zone === 'Tầng trệt').map((r) => r.id);
+      }
+      render();
+    };
+  });
+
+  tbody.querySelectorAll('.btn-pick-rooms').forEach((btn) => {
+    btn.onclick = () => {
+      const t = council.teachers.find((x) => x.id === btn.dataset.id);
+      if (t) openPickAllowedRoomsModal(council, t);
+    };
+  });
+
+  tbody.querySelectorAll('.btn-del-gv').forEach((btn) => {
+    btn.onclick = () => {
+      council.teachers = council.teachers.filter((x) => x.id !== btn.dataset.id);
+      delete council.dutyMatrix[btn.dataset.id];
+      render();
+    };
+  });
+}
+
+function syncShortOrgName() {
+  const l2 = String(state.appMeta.orgLine2 ?? '').trim();
+  const l3 = String(state.appMeta.orgLine3 ?? '').trim();
+  state.appMeta.shortOrgName = [l2, l3].filter(Boolean).join(' - ');
+}
+
+function renderStep1(main, council) {
+  const subjectsSet = Array.from(new Set(council.teachers.map((t) => t.subject).filter(Boolean))).sort((a, b) =>
+    a.localeCompare(b, 'vi')
+  );
+
+  const filteredTeachers = getFilteredTeachers(council);
+  const weakCount = council.teachers.filter((t) => t.healthLimited).length;
+
+  const orgLine1Val =
+    state.appMeta.orgLine1 !== undefined
+      ? state.appMeta.orgLine1
+      : 'SỞ GIÁO DỤC & ĐÀO TẠO TP. HỒ CHÍ MINH';
+  const orgLine2Val =
+    state.appMeta.orgLine2 !== undefined
+      ? state.appMeta.orgLine2
+      : state.appMeta.shortOrgName || 'TRUNG TÂM GIÁO DỤC NGHỀ NGHIỆP';
+  const orgLine3Val =
+    state.appMeta.orgLine3 !== undefined
+      ? state.appMeta.orgLine3
+      : 'GIÁO DỤC THƯỜNG XUYÊN QUẬN 12';
 
   main.innerHTML = `
     <div class="card">
       <div class="card-header">
         <div>
           <h2 class="card-title">1. Thông tin Hội đồng thi &amp; Tiêu đề biểu mẫu</h2>
-          <p class="card-desc">Thông tin này sẽ hiển thị đồng bộ trên tất cả 4 bộ file đầu ra.</p>
+          <p class="card-desc">Thông tin này sẽ hiển thị đồng bộ trên tất cả các bộ file đầu ra (bao gồm cả File 1A và File 1B).</p>
         </div>
       </div>
       <div class="form-grid">
@@ -312,8 +453,16 @@ function renderStep1(main, council) {
           <input type="text" id="meta-arrivalNote" value="${esc(council.arrivalNote)}" />
         </div>
         <div class="field">
-          <label>Đơn vị chủ quản (Dòng 1–3)</label>
-          <input type="text" id="meta-shortOrg" value="${esc(state.appMeta.shortOrgName)}" />
+          <label>Cơ quan chủ quản (Dòng 1 — File 1A, 1B)</label>
+          <input type="text" id="meta-orgLine1" value="${esc(orgLine1Val)}" placeholder="VD: SỞ GIÁO DỤC & ĐÀO TẠO TP. HCM" />
+        </div>
+        <div class="field">
+          <label>Đơn vị / Trường (Dòng 2 — File 1A, 1B)</label>
+          <input type="text" id="meta-orgLine2" value="${esc(orgLine2Val)}" placeholder="VD: TRƯỜNG THPT / TT.GDNN-GDTX..." />
+        </div>
+        <div class="field">
+          <label>Tên đơn vị dòng 3 (tuỳ chọn — File 1A, 1B)</label>
+          <input type="text" id="meta-orgLine3" value="${esc(orgLine3Val)}" placeholder="Để trống nếu tên trường chỉ có 1 dòng" />
         </div>
       </div>
     </div>
@@ -371,43 +520,8 @@ function renderStep1(main, council) {
               <th class="c" style="width:90px">THAO TÁC</th>
             </tr>
           </thead>
-          <tbody>
-            ${
-              filteredTeachers.length === 0
-                ? `<tr><td colspan="8" class="c" style="padding:20px;color:#64748b">Chưa có giáo viên nào. Hãy tải file Excel hoặc bấm "+ Thêm Giáo viên".</td></tr>`
-                : filteredTeachers
-                    .map((t, idx) => {
-                      const allowedLabels = (t.allowedRooms || [])
-                        .map((rid) => roomNameMap.get(rid))
-                        .filter(Boolean);
-                      return `<tr>
-                        <td class="c">${idx + 1}</td>
-                        <td><input type="text" class="gv-edit" data-id="${t.id}" data-field="ho" value="${esc(t.ho)}" /></td>
-                        <td><input type="text" class="gv-edit" data-id="${t.id}" data-field="ten" value="${esc(t.ten)}" style="font-weight:700" /></td>
-                        <td><input type="text" class="gv-edit" data-id="${t.id}" data-field="subject" value="${esc(t.subject)}" /></td>
-                        <td class="c">
-                          <label style="cursor:pointer;display:inline-flex;align-items:center;gap:4px">
-                            <input type="checkbox" class="gv-health-toggle" data-id="${t.id}" ${t.healthLimited ? 'checked' : ''} />
-                            ${t.healthLimited ? '<span class="badge badge-danger">❤️ Yếu</span>' : '<span class="badge badge-gray">Bình thường</span>'}
-                          </label>
-                        </td>
-                        <td>
-                          ${
-                            t.healthLimited
-                              ? `<button class="btn btn-xs btn-outline btn-pick-rooms" data-id="${t.id}">
-                                  ${allowedLabels.length ? `📍 ${esc(allowedLabels.join(', '))}` : '📍 Chọn phòng ưu tiên'}
-                                </button>`
-                              : '<span style="color:#94a3b8;font-size:12px">—</span>'
-                          }
-                        </td>
-                        <td><input type="text" class="gv-edit" data-id="${t.id}" data-field="note" value="${esc(t.note || '')}" placeholder="Ghi chú..." /></td>
-                        <td class="c">
-                          <button class="btn btn-xs btn-ghost-danger btn-del-gv" data-id="${t.id}">Xoá</button>
-                        </td>
-                      </tr>`;
-                    })
-                    .join('')
-            }
+          <tbody id="teacher-tbody">
+            ${renderTeacherRowsHtml(council, filteredTeachers)}
           </tbody>
         </table>
       </div>
@@ -419,25 +533,33 @@ function renderStep1(main, council) {
     </div>
   `;
 
-  // Bind metadata inputs
-  const bindMeta = (id, fn) => {
+  // Bind metadata inputs on input so changes sync immediately
+  const bindMeta = (id, fn, updateTabs = false) => {
     const inp = document.getElementById(id);
     if (inp) {
-      inp.onchange = () => {
+      inp.oninput = () => {
         fn(inp.value);
         saveState();
-        renderCouncilTabs();
+        if (updateTabs) renderCouncilTabs();
       };
     }
   };
-  bindMeta('meta-name', (v) => (council.name = v.trim() || council.name));
+  bindMeta('meta-name', (v) => (council.name = v.trim() || council.name), true);
   bindMeta('meta-examTitle', (v) => (council.examTitle = v));
   bindMeta('meta-cohortTitle', (v) => (council.cohortTitle = v));
   bindMeta('meta-schoolYear', (v) => (council.schoolYear = v));
   bindMeta('meta-decisionText', (v) => (council.decisionText = v));
   bindMeta('meta-sessionTimeInfo', (v) => (council.sessionTimeInfo = v));
   bindMeta('meta-arrivalNote', (v) => (council.arrivalNote = v));
-  bindMeta('meta-shortOrg', (v) => (state.appMeta.shortOrgName = v));
+  bindMeta('meta-orgLine1', (v) => (state.appMeta.orgLine1 = v));
+  bindMeta('meta-orgLine2', (v) => {
+    state.appMeta.orgLine2 = v;
+    syncShortOrgName();
+  });
+  bindMeta('meta-orgLine3', (v) => {
+    state.appMeta.orgLine3 = v;
+    syncShortOrgName();
+  });
 
   // Download template
   document.getElementById('btn-dl-template').onclick = async () => {
@@ -464,19 +586,24 @@ function renderStep1(main, council) {
     if (fileInp.files[0]) handleTeacherFileUpload(fileInp.files[0]);
   };
 
-  // Search & filter
+  const teacherTbody = document.getElementById('teacher-tbody');
+  bindTeacherRowEvents(teacherTbody, council);
+
+  // Debounced in-place search (keeps cursor & avoids full page re-render)
   document.getElementById('teacher-search').oninput = (e) => {
     teacherSearch = e.target.value;
-    render();
-    const el = document.getElementById('teacher-search');
-    if (el) {
-      el.focus();
-      el.setSelectionRange(el.value.length, el.value.length);
-    }
+    if (_searchTimer) clearTimeout(_searchTimer);
+    _searchTimer = setTimeout(() => {
+      const tb = document.getElementById('teacher-tbody');
+      if (!tb) return;
+      tb.innerHTML = renderTeacherRowsHtml(council, getFilteredTeachers(council));
+      bindTeacherRowEvents(tb, council);
+    }, 120);
   };
   document.getElementById('teacher-subj-filter').onchange = (e) => {
     teacherSubjFilter = e.target.value;
-    render();
+    teacherTbody.innerHTML = renderTeacherRowsHtml(council, getFilteredTeachers(council));
+    bindTeacherRowEvents(teacherTbody, council);
   };
 
   // Add teacher
@@ -540,44 +667,6 @@ function renderStep1(main, council) {
     pullBtn.onclick = () => openPullMasterModal(council);
   }
 
-  // Inline edits
-  main.querySelectorAll('.gv-edit').forEach((inp) => {
-    inp.onchange = () => {
-      const t = council.teachers.find((x) => x.id === inp.dataset.id);
-      if (!t) return;
-      const val = inp.value.trim();
-      t[inp.dataset.field] = inp.dataset.field === 'ten' ? val.toUpperCase() : val;
-      saveState();
-    };
-  });
-
-  main.querySelectorAll('.gv-health-toggle').forEach((chk) => {
-    chk.onchange = () => {
-      const t = council.teachers.find((x) => x.id === chk.dataset.id);
-      if (!t) return;
-      t.healthLimited = chk.checked;
-      if (t.healthLimited && (!t.allowedRooms || t.allowedRooms.length === 0)) {
-        t.allowedRooms = council.rooms.filter((r) => r.zone === 'Tầng trệt').map((r) => r.id);
-      }
-      render();
-    };
-  });
-
-  main.querySelectorAll('.btn-pick-rooms').forEach((btn) => {
-    btn.onclick = () => {
-      const t = council.teachers.find((x) => x.id === btn.dataset.id);
-      if (t) openPickAllowedRoomsModal(council, t);
-    };
-  });
-
-  main.querySelectorAll('.btn-del-gv').forEach((btn) => {
-    btn.onclick = () => {
-      council.teachers = council.teachers.filter((x) => x.id !== btn.dataset.id);
-      delete council.dutyMatrix[btn.dataset.id];
-      render();
-    };
-  });
-
   document.getElementById('btn-next-1').onclick = () => {
     currentStep = 2;
     render();
@@ -594,7 +683,14 @@ async function handleTeacherFileUpload(file) {
       state.masterTeachers = res.teachers;
       state.councils = res.councils;
       state.activeCouncilId = res.councils[0].id;
+      if (res.orgHeader) {
+        state.appMeta.orgLine1 = res.orgHeader.orgLine1 || '';
+        state.appMeta.orgLine2 = res.orgHeader.orgLine2 || '';
+        state.appMeta.orgLine3 = res.orgHeader.orgLine3 || '';
+        syncShortOrgName();
+      }
       activeSessionTabId = null;
+      previewSessionFilter = null;
       swapSelection = null;
       selectedRoomIds.clear();
       toast(
@@ -1067,6 +1163,18 @@ function renderStep2(main, council) {
     }
   };
 
+  const syncRoomSelectionUi = () => {
+    const delSelBtn = document.getElementById('btn-del-selected-rooms');
+    if (delSelBtn) {
+      delSelBtn.textContent = `🗑️ Xoá phòng đã chọn (${selectedRoomIds.size})`;
+      delSelBtn.disabled = selectedRoomIds.size === 0;
+    }
+    const chkAll = document.getElementById('chk-all-rooms');
+    if (chkAll) {
+      chkAll.checked = council.rooms.length > 0 && selectedRoomIds.size === council.rooms.length;
+    }
+  };
+
   const chkAllRooms = document.getElementById('chk-all-rooms');
   if (chkAllRooms) {
     chkAllRooms.onchange = () => {
@@ -1075,7 +1183,12 @@ function renderStep2(main, council) {
       } else {
         selectedRoomIds.clear();
       }
-      render();
+      main.querySelectorAll('.rm-select-chk').forEach((c) => {
+        c.checked = selectedRoomIds.has(c.dataset.id);
+        const tr = c.closest('tr');
+        if (tr) tr.classList.toggle('row-selected', c.checked);
+      });
+      syncRoomSelectionUi();
     };
   }
 
@@ -1083,7 +1196,9 @@ function renderStep2(main, council) {
     chk.onchange = () => {
       if (chk.checked) selectedRoomIds.add(chk.dataset.id);
       else selectedRoomIds.delete(chk.dataset.id);
-      render();
+      const tr = chk.closest('tr');
+      if (tr) tr.classList.toggle('row-selected', chk.checked);
+      syncRoomSelectionUi();
     };
   });
 
@@ -1326,12 +1441,11 @@ function openSessionRoomPickerModal(council, sess) {
 // ============================================================================
 // STEP 3: LỊCH TRỰC (x / VP / GS / NGHỈ)
 // ============================================================================
-function renderStep3(main, council) {
+function buildStep3KpiHtml(council) {
   const sessions = council.sessions;
   const teachers = council.teachers;
   const dutyMatrix = council.dutyMatrix || {};
-
-  const summaryHtml = sessions
+  return sessions
     .map((s) => {
       const rCnt = getSessionActiveRooms(council, s).length;
       let xCnt = 0;
@@ -1357,6 +1471,12 @@ function renderStep3(main, council) {
       </div>`;
     })
     .join('');
+}
+
+function renderStep3(main, council) {
+  const sessions = council.sessions;
+  const teachers = council.teachers;
+  const dutyMatrix = council.dutyMatrix || {};
 
   main.innerHTML = `
     <div class="card">
@@ -1371,7 +1491,7 @@ function renderStep3(main, council) {
         </div>
       </div>
 
-      <div class="kpi-grid">${summaryHtml}</div>
+      <div class="kpi-grid" id="step3-kpi-grid">${buildStep3KpiHtml(council)}</div>
 
       <div class="table-wrap">
         <table class="data-table">
@@ -1435,6 +1555,18 @@ function renderStep3(main, council) {
   `;
 
   const cycleOrder = ['x', 'VP', 'GS', ''];
+  const dutyClassFor = (mk) =>
+    mk === 'x' ? 'duty-x' : mk === 'VP' ? 'duty-VP' : mk === 'GS' ? 'duty-GS' : 'duty-empty';
+  const applyDutyBtnVisual = (btn, mk) => {
+    btn.className = `duty-btn ${dutyClassFor(mk)}`;
+    btn.textContent = mk || '—';
+  };
+  const refreshStep3Kpis = () => {
+    const kpiEl = document.getElementById('step3-kpi-grid');
+    if (kpiEl) kpiEl.innerHTML = buildStep3KpiHtml(council);
+    saveState();
+  };
+
   main.querySelectorAll('.duty-btn').forEach((btn) => {
     btn.onclick = () => {
       const { tid, sid } = btn.dataset;
@@ -1443,7 +1575,8 @@ function renderStep3(main, council) {
       const nxt = cycleOrder[(cycleOrder.indexOf(cur) + 1) % cycleOrder.length];
       council.dutyMatrix[tid][sid] = nxt;
       council.schedule = null;
-      render();
+      applyDutyBtnVisual(btn, nxt);
+      refreshStep3Kpis();
     };
   });
 
@@ -1457,7 +1590,11 @@ function renderStep3(main, council) {
         council.dutyMatrix[tid][s.id] = nxt;
       });
       council.schedule = null;
-      render();
+      const tr = btn.closest('tr');
+      if (tr) {
+        tr.querySelectorAll('.duty-btn').forEach((b) => applyDutyBtnVisual(b, nxt));
+      }
+      refreshStep3Kpis();
     };
   });
 
@@ -1501,20 +1638,30 @@ function renderStep3(main, council) {
 // STEP 4: XẾP GIÁM THỊ TỰ ĐỘNG & ĐIỀU CHỈNH THỦ CÔNG
 // ============================================================================
 function runAutoSchedule(council, freshSeed = false) {
-  if (freshSeed) seedCounter += 97;
-  const res = scheduleCouncil(council, {
-    rules: state.rules,
-    seed: seedCounter,
-    restarts: 8,
-  });
-  council.schedule = res.schedule;
-  swapSelection = null;
-  render();
-  if (res.audit.hasCritical) {
-    toast('Đã xếp xong, vui lòng xem cảnh báo trên bảng kiểm tra chất lượng.', 'warn');
-  } else {
-    toast('Đã xếp Giám thị tối ưu — 0 trùng phòng, 0 trùng cặp, cân bằng vai trò!', 'ok');
+  const autoBtn = document.getElementById('btn-auto-run');
+  const altBtn = document.getElementById('btn-alt-run');
+  if (autoBtn) {
+    autoBtn.disabled = true;
+    autoBtn.textContent = '⏳ Đang xếp...';
   }
+  if (altBtn) altBtn.disabled = true;
+
+  requestAnimationFrame(() => {
+    if (freshSeed) seedCounter += 97;
+    const res = scheduleCouncil(council, {
+      rules: state.rules,
+      seed: seedCounter,
+      restarts: 6,
+    });
+    council.schedule = res.schedule;
+    swapSelection = null;
+    render();
+    if (res.audit.hasCritical) {
+      toast('Đã xếp xong, vui lòng xem cảnh báo trên bảng kiểm tra chất lượng.', 'warn');
+    } else {
+      toast('Đã xếp Giám thị tối ưu — 0 trùng phòng, 0 trùng cặp, cân bằng vai trò!', 'ok');
+    }
+  });
 }
 
 function renderStep4(main, council) {
@@ -1695,16 +1842,12 @@ function renderStep4(main, council) {
       };
     });
 
-    // Direct inline dropdown edit
-    main.querySelectorAll('.slot-select').forEach((sel) => {
-      sel.onchange = () => {
-        const { sid, rid, role } = sel.dataset;
-        const newTid = sel.value || null;
-        if (!schedule.sessions[sid].rooms[rid]) {
-          schedule.sessions[sid].rooms[rid] = { gt1: null, gt2: null };
-        }
-        schedule.sessions[sid].rooms[rid][role] = newTid;
-        render();
+    // Direct teacher picker modal
+    main.querySelectorAll('.slot-trigger').forEach((btn) => {
+      btn.onclick = () => {
+        const { sid, rid, role } = btn.dataset;
+        const targetSess = council.sessions.find((s) => s.id === sid);
+        if (targetSess) openSlotTeacherPickerModal(council, targetSess, rid, role);
       };
     });
   }
@@ -1717,6 +1860,93 @@ function renderStep4(main, council) {
     currentStep = 5;
     render();
   };
+}
+
+function openSlotTeacherPickerModal(council, sess, roomId, role) {
+  const rm = council.rooms.find((r) => r.id === roomId);
+  const sessAssign = council.schedule?.sessions?.[sess.id] || { rooms: {} };
+  const curId = sessAssign.rooms?.[roomId]?.[role] || '';
+  const activePool = council.teachers.filter(
+    (t) => (council.dutyMatrix[t.id]?.[sess.id] || '') === 'x'
+  );
+
+  // Map where each teacher is currently placed in this session
+  const placedMap = new Map();
+  Object.entries(sessAssign.rooms || {}).forEach(([rId, pair]) => {
+    const rObj = council.rooms.find((x) => x.id === rId);
+    const rName = rObj ? rObj.name : rId;
+    if (pair.gt1) placedMap.set(pair.gt1, `${rName} (GT1)`);
+    if (pair.gt2) placedMap.set(pair.gt2, `${rName} (GT2)`);
+  });
+  (sessAssign.gt3 || []).forEach((tid) => placedMap.set(tid, 'GT3'));
+
+  const renderList = (q = '') => {
+    const qUp = stripAccentsUpper(q);
+    const list = activePool.filter((t) => {
+      if (!qUp) return true;
+      return stripAccentsUpper(`${t.ho} ${t.ten} ${t.subject}`).includes(qUp);
+    });
+    return list
+      .map((t) => {
+        const curPlace = placedMap.get(t.id);
+        const isCur = t.id === curId;
+        return `<button class="picker-item ${isCur ? 'active' : ''}" data-tid="${t.id}">
+          <span>
+            ${t.healthLimited ? '❤️ ' : ''}<strong>${esc(formatFullName(t.ho, t.ten))}</strong>
+            <span class="badge badge-gray" style="margin-left:6px">${esc(t.subject)}</span>
+          </span>
+          <span style="font-size:12px;color:${isCur ? '#1d4ed8' : '#64748b'}">
+            ${isCur ? '✓ Đang chọn' : curPlace ? `Đang ở ${esc(curPlace)}` : 'Chưa xếp'}
+          </span>
+        </button>`;
+      })
+      .join('');
+  };
+
+  openModal(
+    `
+    <h3 style="margin-top:0">Chọn ${role === 'gt1' ? 'Giám thị 1' : 'Giám thị 2'} — ${esc(rm?.name || '')} (${esc(sess.subject)})</h3>
+    <div style="display:flex;gap:8px;margin-bottom:10px">
+      <input type="text" id="picker-search" placeholder="🔍 Tìm nhanh tên hoặc môn dạy..." />
+      <button class="btn btn-sm btn-ghost-danger" id="picker-clear">— Bỏ trống</button>
+    </div>
+    <div id="picker-list" class="picker-list">${renderList('')}</div>
+    <div style="display:flex;justify-content:flex-end;margin-top:12px">
+      <button class="btn btn-outline" id="m-cancel">Đóng</button>
+    </div>
+  `,
+    (box, close) => {
+      const listEl = box.querySelector('#picker-list');
+      const searchInp = box.querySelector('#picker-search');
+      const bindClicks = () => {
+        listEl.querySelectorAll('.picker-item').forEach((item) => {
+          item.onclick = () => {
+            if (!council.schedule.sessions[sess.id].rooms[roomId]) {
+              council.schedule.sessions[sess.id].rooms[roomId] = { gt1: null, gt2: null };
+            }
+            council.schedule.sessions[sess.id].rooms[roomId][role] = item.dataset.tid;
+            close();
+            render();
+          };
+        });
+      };
+      bindClicks();
+      searchInp.focus();
+      searchInp.oninput = () => {
+        listEl.innerHTML = renderList(searchInp.value);
+        bindClicks();
+      };
+      box.querySelector('#picker-clear').onclick = () => {
+        if (!council.schedule.sessions[sess.id].rooms[roomId]) {
+          council.schedule.sessions[sess.id].rooms[roomId] = { gt1: null, gt2: null };
+        }
+        council.schedule.sessions[sess.id].rooms[roomId][role] = null;
+        close();
+        render();
+      };
+      box.querySelector('#m-cancel').onclick = close;
+    }
+  );
 }
 
 function renderScheduleRoomsTab(council, sess, schedule, audit, tMap) {
@@ -1751,6 +1981,7 @@ function renderScheduleRoomsTab(council, sess, schedule, audit, tMap) {
 
   const renderSlotCell = (rm, role) => {
     const curId = sessAssign.rooms?.[rm.id]?.[role] || '';
+    const tObj = curId ? tMap.get(curId) : null;
     const isPinned = Boolean(council.pins?.[sess.id]?.[rm.id]?.[role]);
     const isSwapSrc =
       swapSelection &&
@@ -1763,17 +1994,16 @@ function renderScheduleRoomsTab(council, sess, schedule, audit, tMap) {
         weakSet.has(`${rm.id}|${curId}`) ||
         repeatRoomSet.has(`${rm.id}|${curId}`));
 
+    const labelHtml = tObj
+      ? `${tObj.healthLimited ? '❤️ ' : ''}<span class="slot-name">${esc(formatFullName(tObj.ho, tObj.ten))}</span> <span class="slot-subj">(${esc(tObj.subject)})</span>`
+      : `<span class="slot-empty">— Trống —</span>`;
+
     return `
       <div class="slot-box ${isSwapSrc ? 'selected-swap' : ''} ${isPinned ? 'pinned' : ''} ${isConflict ? 'conflict' : ''}">
-        <select class="slot-select" data-sid="${sess.id}" data-rid="${rm.id}" data-role="${role}">
-          <option value="">— Trống —</option>
-          ${activePool
-            .map(
-              (t) =>
-                `<option value="${t.id}" ${t.id === curId ? 'selected' : ''}>${t.healthLimited ? '❤️ ' : ''}${esc(formatFullName(t.ho, t.ten))} (${esc(t.subject)})</option>`
-            )
-            .join('')}
-        </select>
+        <button class="slot-trigger" data-sid="${sess.id}" data-rid="${rm.id}" data-role="${role}" title="Bấm để chọn hoặc đổi giám thị">
+          <span class="slot-trigger-text">${labelHtml}</span>
+          <span class="slot-caret">▾</span>
+        </button>
         <button class="icon-btn btn-pin-slot ${isPinned ? 'active' : ''}" data-sid="${sess.id}" data-rid="${rm.id}" data-role="${role}" title="Ghim cố định trước khi xếp lại">📌</button>
         <button class="icon-btn btn-swap-slot" data-sid="${sess.id}" data-rid="${rm.id}" data-role="${role}" title="Đổi chỗ (bấm 2 ô để hoán đổi)">⇄</button>
       </div>
@@ -1891,12 +2121,19 @@ function renderScheduleTeachersTab(council, audit) {
 // ============================================================================
 function renderStep5(main, council) {
   if (!council.schedule) {
-    const res = scheduleCouncil(council, { rules: state.rules, seed: seedCounter, restarts: 8 });
+    const res = scheduleCouncil(council, { rules: state.rules, seed: seedCounter, restarts: 6 });
     council.schedule = res.schedule;
     saveState();
   }
   const schedule = council.schedule;
   const names = getExportFilenames(council);
+
+  if (
+    previewSessionFilter === null ||
+    (previewSessionFilter !== 'ALL' && !council.sessions.some((s) => s.id === previewSessionFilter))
+  ) {
+    previewSessionFilter = council.sessions[0]?.id || 'ALL';
+  }
 
   const docs = [
     {
@@ -2024,6 +2261,7 @@ function renderStep5(main, council) {
   }
 
   const downloadSingleDoc = async (docId) => {
+    flushSaveState();
     try {
       if (docId === 'f1a') {
         downloadBlob(await buildFile1A_AssignmentXlsx(council, schedule, state.appMeta), names.f1a);
@@ -2097,6 +2335,7 @@ function bootstrap() {
   };
 
   document.getElementById('btn-save-json').onclick = () => {
+    flushSaveState();
     const json = JSON.stringify(state, null, 2);
     downloadBlob(new TextEncoder().encode(json), 'Du_An_Xep_Giam_Thi.json', 'application/json');
     toast('Đã lưu toàn bộ dự án ra file .json.');
@@ -2165,6 +2404,11 @@ function bootstrap() {
   document.getElementById('modal-backdrop').onclick = (e) => {
     if (e.target.id === 'modal-backdrop') closeModal();
   };
+
+  window.addEventListener('beforeunload', flushSaveState);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushSaveState();
+  });
 
   render();
 }

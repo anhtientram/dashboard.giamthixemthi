@@ -50,12 +50,38 @@ function safeFilePart(str) {
     .replace(/^_+|_+$/g, '');
 }
 
+export function getOrgHeader(appMeta = {}) {
+  const line1 =
+    appMeta.orgLine1 !== undefined
+      ? String(appMeta.orgLine1)
+      : 'SỞ GIÁO DỤC & ĐÀO TẠO TP. HỒ CHÍ MINH';
+  const line2 =
+    appMeta.orgLine2 !== undefined
+      ? String(appMeta.orgLine2)
+      : appMeta.shortOrgName !== undefined
+      ? String(appMeta.shortOrgName)
+      : 'TRUNG TÂM GIÁO DỤC NGHỀ NGHIỆP';
+  const line3 =
+    appMeta.orgLine3 !== undefined
+      ? String(appMeta.orgLine3)
+      : 'GIÁO DỤC THƯỜNG XUYÊN QUẬN 12';
+  const combinedUnit =
+    [line2, line3]
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(' - ') ||
+    String(appMeta.shortOrgName || '').trim() ||
+    '';
+  return { line1, line2, line3, combinedUnit };
+}
+
 // ============================================================================
 // FILE 1A: DANH SÁCH PHÂN CÔNG GIÁM THỊ COI THI (Từng buổi + Tổng hợp theo GV)
 // ============================================================================
 export async function buildFile1A_AssignmentXlsx(council, schedule, appMeta) {
   const tMap = buildTeacherMap(council);
   const sessions = council.sessions || [];
+  const org = getOrgHeader(appMeta);
   const sheets = [];
 
   sessions.forEach((sess, idx) => {
@@ -64,7 +90,7 @@ export async function buildFile1A_AssignmentXlsx(council, schedule, appMeta) {
     const { vp, gs, gt3 } = getDutyLists(council, sess, schedule);
 
     const rows = [
-      { height: 20, cells: { 1: { v: appMeta.shortOrgName || 'TRUNG TÂM GDNN-GDTX QUẬN 12', s: 'quocHieu' } } },
+      { height: 20, cells: { 1: { v: org.combinedUnit || org.line1, s: 'quocHieu' } } },
       { height: 20, cells: { 1: { v: `${council.examTitle || 'DANH SÁCH GIÁM THỊ COI THI'} - ${council.cohortTitle || council.name}`, s: 'subtitle' } } },
       { height: 18, cells: { 1: { v: `NĂM HỌC ${council.schoolYear || '2026 - 2027'}`, s: 'subtitle' } } },
       { height: 22, cells: { 1: { v: `DANH SÁCH PHÂN CÔNG GIÁM THỊ BUỔI THI (${sess.code || `T${idx + 1}`})`, s: 'title' } } },
@@ -255,6 +281,7 @@ export async function buildFile1B_DecisionRosterXlsx(council, appMeta) {
   const sessions = council.sessions || [];
   const teachers = council.teachers || [];
   const dutyMatrix = council.dutyMatrix || {};
+  const org = getOrgHeader(appMeta);
   const totalCols = Math.max(6, 4 + sessions.length + 1); // A..D + sessions + GHI CHÚ
   const lastCol = colIndexToLetters(totalCols);
   const rightHdrStart = Math.min(5, totalCols - 2);
@@ -265,21 +292,21 @@ export async function buildFile1B_DecisionRosterXlsx(council, appMeta) {
     {
       height: 18,
       cells: {
-        1: { v: appMeta.orgLine1 || 'SỞ GIÁO DỤC & ĐÀO TẠO TP. HỒ CHÍ MINH', s: 'orgName' },
+        1: { v: org.line1, s: 'orgName' },
         [rightHdrStart]: { v: 'CỘNG HOÀ XÃ HỘI CHỦ NGHĨA VIỆT NAM', s: 'quocHieu' },
       },
     },
     {
       height: 18,
       cells: {
-        1: { v: appMeta.orgLine2 || 'TRUNG TÂM GIÁO DỤC NGHỀ NGHIỆP', s: 'quocHieu' },
+        1: { v: org.line2, s: 'quocHieu' },
         [rightHdrStart]: { v: 'Độc lập - Tự do - Hạnh phúc', s: 'tieuNgu' },
       },
     },
     {
       height: 18,
       cells: {
-        1: { v: appMeta.orgLine3 || 'GIÁO DỤC THƯỜNG XUYÊN QUẬN 12', s: 'quocHieu' },
+        1: { v: org.line3, s: 'quocHieu' },
       },
     },
     { height: 8, cells: {} },
@@ -984,6 +1011,8 @@ export function renderPreviewHtml(docType, sessionIdOrAll, council, schedule, ap
       ? sessions
       : sessions.filter((s) => s.id === sessionIdOrAll);
 
+  const org = getOrgHeader(appMeta);
+
   if (docType === 'f1b') {
     const teachers = council.teachers || [];
     const dutyMatrix = council.dutyMatrix || {};
@@ -1015,9 +1044,9 @@ export function renderPreviewHtml(docType, sessionIdOrAll, council, schedule, ap
       <div class="a4-sheet landscape">
         <div class="doc-header-split">
           <div class="doc-org">
-            <div>${esc(appMeta.orgLine1)}</div>
-            <div><strong>${esc(appMeta.orgLine2)}</strong></div>
-            <div><strong>${esc(appMeta.orgLine3)}</strong></div>
+            ${org.line1 ? `<div>${esc(org.line1)}</div>` : ''}
+            ${org.line2 ? `<div><strong>${esc(org.line2)}</strong></div>` : ''}
+            ${org.line3 ? `<div><strong>${esc(org.line3)}</strong></div>` : ''}
           </div>
           <div class="doc-quoc-hieu">
             <div><strong>CỘNG HOÀ XÃ HỘI CHỦ NGHĨA VIỆT NAM</strong></div>
@@ -1128,7 +1157,8 @@ export function renderPreviewHtml(docType, sessionIdOrAll, council, schedule, ap
         return `
           <div class="a4-sheet landscape ${idx > 0 ? 'page-break' : ''}">
             <div class="doc-center-hdr">
-              <div><strong>${esc(appMeta.shortOrgName || 'TRUNG TÂM GDNN-GDTX QUẬN 12')}</strong></div>
+              ${org.line1 ? `<div>${esc(org.line1)}</div>` : ''}
+              <div><strong>${esc(org.combinedUnit || org.line1)}</strong></div>
               <div><strong>${esc(council.examTitle || 'HỘI ĐỒNG COI KIỂM TRA')} - ${esc(council.cohortTitle || council.name)}</strong></div>
               <div>NĂM HỌC ${esc(council.schoolYear)}</div>
             </div>

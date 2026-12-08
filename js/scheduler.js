@@ -305,13 +305,20 @@ export function auditSchedule(council, schedule, rulesInput = {}) {
 export function scheduleCouncil(council, options = {}) {
   const rules = { ...DEFAULT_RULES, ...(options.rules || {}) };
   const baseSeed = Number(options.seed) || Date.now();
-  const restarts = options.restarts || 8;
+  const restarts = options.restarts || 6;
 
   const teachers = council.teachers || [];
+  const allRooms = council.rooms || [];
   const sessions = council.sessions || [];
   const dutyMatrix = council.dutyMatrix || {};
   const pins = council.pins || {};
   const teacherMap = new Map(teachers.map((t) => [t.id, t]));
+  const teacherIdxMap = new Map(teachers.map((t, i) => [t.id, i]));
+  const globalRoomIdxMap = new Map(allRooms.map((r, i) => [r.id, i]));
+
+  const T = teachers.length;
+  const R = allRooms.length;
+  const S = sessions.length;
 
   // Precompute active pool & slots per session
   const sessionInfos = sessions.map((sess, sIdx) => {
@@ -320,17 +327,11 @@ export function scheduleCouncil(council, options = {}) {
     const activeTeachers = teachers.filter((t) => (dutyMatrix[t.id]?.[sess.id] || '') === 'x');
     const sessPins = pins[sess.id] || {};
 
-    // Collect pinned teachers & pinned GT2 rooms
-    const pinnedTeacherIds = new Set();
     const pinnedGt2RoomIds = new Set();
     for (const rm of rooms) {
       const p = sessPins[rm.id];
       if (!p) continue;
-      if (p.gt1 && activeTeachers.some((t) => t.id === p.gt1)) {
-        pinnedTeacherIds.add(p.gt1);
-      }
       if (p.gt2 && activeTeachers.some((t) => t.id === p.gt2)) {
-        pinnedTeacherIds.add(p.gt2);
         pinnedGt2RoomIds.add(rm.id);
       }
     }
@@ -348,8 +349,6 @@ export function scheduleCouncil(council, options = {}) {
 
     const gt2RoomIds = selectGt2RoomIds(rooms, numGt2, sIdx, pinnedGt2RoomIds);
 
-    // Build slot list for this session:
-    // Each slot: { slotIdx, role: 'GT1'|'GT2'|'GT3', roomId: string|null, roomIdx: number, pinnedTeacherId: string|null }
     const slots = [];
     rooms.forEach((rm, rIdx) => {
       const p = sessPins[rm.id] || {};
@@ -357,8 +356,10 @@ export function scheduleCouncil(council, options = {}) {
       slots.push({
         slotIdx: slots.length,
         role: 'GT1',
+        roleCode: 1,
         roomId: rm.id,
         roomIdx: rIdx,
+        gRoomIdx: globalRoomIdxMap.get(rm.id) ?? -1,
         pinnedTeacherId: pGt1,
       });
       if (gt2RoomIds.has(rm.id)) {
@@ -366,8 +367,10 @@ export function scheduleCouncil(council, options = {}) {
         slots.push({
           slotIdx: slots.length,
           role: 'GT2',
+          roleCode: 2,
           roomId: rm.id,
           roomIdx: rIdx,
+          gRoomIdx: globalRoomIdxMap.get(rm.id) ?? -1,
           pinnedTeacherId: pGt2,
         });
       }
@@ -376,13 +379,14 @@ export function scheduleCouncil(council, options = {}) {
       slots.push({
         slotIdx: slots.length,
         role: 'GT3',
+        roleCode: 3,
         roomId: null,
         roomIdx: -1,
+        gRoomIdx: -1,
         pinnedTeacherId: null,
       });
     }
 
-    // Also link each room to its GT1 slotIdx and GT2 slotIdx
     const roomSlots = new Map();
     slots.forEach((sl) => {
       if (!sl.roomId) return;
@@ -390,6 +394,14 @@ export function scheduleCouncil(council, options = {}) {
       if (sl.role === 'GT1') roomSlots.get(sl.roomId).gt1Slot = sl.slotIdx;
       else if (sl.role === 'GT2') roomSlots.get(sl.roomId).gt2Slot = sl.slotIdx;
     });
+
+    const slotPartner = new Int32Array(slots.length).fill(-1);
+    for (const [, rs] of roomSlots.entries()) {
+      if (rs.gt1Slot !== undefined && rs.gt2Slot !== undefined) {
+        slotPartner[rs.gt1Slot] = rs.gt2Slot;
+        slotPartner[rs.gt2Slot] = rs.gt1Slot;
+      }
+    }
 
     return {
       sess,
@@ -400,6 +412,7 @@ export function scheduleCouncil(council, options = {}) {
       examSubjKeys: new Set(parseExamSubjects(sess.subject)),
       slots,
       roomSlots,
+      slotPartner,
     };
   });
 
@@ -423,105 +436,77 @@ export function scheduleCouncil(council, options = {}) {
     teacherTargetGt2.set(t.id, act * avgGt2Ratio);
   }
 
-  // Evaluate total objective cost for a candidate solution
-  // sol: array per session of Array<teacherId | null> indexed by slotIdx
-  function computeTotalCost(sol) {
-    let cost = 0;
-    const roomVisits = new Map(); // `${tId}|${roomId}` -> count
-    const pairs = new Map(); // pairKey -> count
-    const gt2Counts = new Map();
-    const gt3Counts = new Map();
+  // Flat typed lookup tables for O(1) incremental local search
+  const teacherWeakFlag = new Uint8Array(T);
+  const teacherAllowedMask = new Uint8Array(Math.max(1, T * R));
+  const teacherPairGroupId = new Int32Array(T);
+  const teacherPairIsGeneric = new Uint8Array(T);
+  const teacherTargetGt2Arr = new Float64Array(T);
+  const teacherActiveArr = new Uint16Array(T);
+  const isOwnSubject = new Uint8Array(Math.max(1, S * T));
 
-    for (let sIdx = 0; sIdx < sessionInfos.length; sIdx++) {
-      const info = sessionInfos[sIdx];
-      const assign = sol[sIdx];
+  const pairGroupMap = new Map();
+  let nextGroupId = 1;
 
-      for (let i = 0; i < info.slots.length; i++) {
-        const tId = assign[i];
-        if (!tId) continue;
-        const t = teacherMap.get(tId);
-        const sl = info.slots[i];
-
-        if (sl.role === 'GT2') {
-          gt2Counts.set(tId, (gt2Counts.get(tId) || 0) + 1);
-        } else if (sl.role === 'GT3') {
-          gt3Counts.set(tId, (gt3Counts.get(tId) || 0) + 1);
-        }
-
-        if (sl.roomId) {
-          // Rule 6: Weak health
-          if (
-            rules.respectWeakHealth &&
-            t.healthLimited &&
-            Array.isArray(t.allowedRooms) &&
-            t.allowedRooms.length > 0 &&
-            !t.allowedRooms.includes(sl.roomId)
-          ) {
-            cost += 120000;
-          }
-
-          // Rule 1: Room repeat
-          if (rules.noRoomRepeat) {
-            const rv = `${tId}|${sl.roomId}`;
-            const prev = roomVisits.get(rv) || 0;
-            if (prev > 0) cost += 12000 * prev;
-            roomVisits.set(rv, prev + 1);
-          }
-
-          // Rule 3: Own subject
-          if (rules.avoidOwnSubject) {
-            const tSubj = normalizeSubject(t.subject);
-            if (tSubj && info.examSubjKeys.has(tSubj)) {
-              cost += sl.role === 'GT1' ? 3200 : 1100;
-            }
-          }
-        }
-      }
-
-      // Room pair checks (Rule 2 + Rule 4)
-      for (const [, rs] of info.roomSlots.entries()) {
-        if (rs.gt1Slot === undefined || rs.gt2Slot === undefined) continue;
-        const id1 = assign[rs.gt1Slot];
-        const id2 = assign[rs.gt2Slot];
-        if (!id1 || !id2) continue;
-
-        if (rules.noPairRepeat) {
-          const pk = pairKey(id1, id2);
-          const prevP = pairs.get(pk) || 0;
-          if (prevP > 0) cost += 9000 * prevP;
-          pairs.set(pk, prevP + 1);
-        }
-
-        if (rules.avoidSameSubjectPair) {
-          const t1 = teacherMap.get(id1);
-          const t2 = teacherMap.get(id2);
-          const k1 = getSubjectPairKey(t1.subject);
-          const k2 = getSubjectPairKey(t2.subject);
-          if (k1.key && k1.key === k2.key) {
-            cost += k1.isGenericRole ? 600 : 2500;
-          }
-        }
-      }
+  teachers.forEach((t, tIdx) => {
+    teacherTargetGt2Arr[tIdx] = teacherTargetGt2.get(t.id) || 0;
+    teacherActiveArr[tIdx] = teacherActiveTotal.get(t.id) || 0;
+    if (t.healthLimited && Array.isArray(t.allowedRooms) && t.allowedRooms.length > 0) {
+      teacherWeakFlag[tIdx] = 1;
+      t.allowedRooms.forEach((rid) => {
+        const gr = globalRoomIdxMap.get(rid);
+        if (gr !== undefined) teacherAllowedMask[tIdx * R + gr] = 1;
+      });
     }
-
-    // Rule 5: Role balancing across sessions
-    if (rules.balanceRoles) {
-      for (const [tId, act] of teacherActiveTotal.entries()) {
-        if (act === 0) continue;
-        const c2 = gt2Counts.get(tId) || 0;
-        const target2 = teacherTargetGt2.get(tId) || 0;
-        const diff2 = c2 - target2;
-        cost += 2200 * diff2 * diff2;
-
-        const c3 = gt3Counts.get(tId) || 0;
-        if (c3 > 1) cost += 1800 * (c3 - 1) * (c3 - 1);
-      }
+    const pk = getSubjectPairKey(t.subject);
+    if (pk.key) {
+      if (!pairGroupMap.has(pk.key)) pairGroupMap.set(pk.key, nextGroupId++);
+      teacherPairGroupId[tIdx] = pairGroupMap.get(pk.key);
+      teacherPairIsGeneric[tIdx] = pk.isGenericRole ? 1 : 0;
     }
+    const tSubj = normalizeSubject(t.subject);
+    if (tSubj) {
+      sessionInfos.forEach((info, sIdx) => {
+        if (info.examSubjKeys.has(tSubj)) {
+          isOwnSubject[sIdx * T + tIdx] = 1;
+        }
+      });
+    }
+  });
 
-    return cost;
-  }
+  const singleSlotCost = (sIdx, tIdx, roleCode, gRoomIdx) => {
+    if (tIdx < 0 || gRoomIdx < 0) return 0;
+    let c = 0;
+    if (
+      rules.respectWeakHealth &&
+      teacherWeakFlag[tIdx] &&
+      !teacherAllowedMask[tIdx * R + gRoomIdx]
+    ) {
+      c += 120000;
+    }
+    if (rules.avoidOwnSubject && isOwnSubject[sIdx * T + tIdx]) {
+      c += roleCode === 1 ? 3200 : 1100;
+    }
+    return c;
+  };
 
-  // Helper for incremental single-slot cost during greedy construction
+  const pairSubjectCost = (t1, t2) => {
+    if (!rules.avoidSameSubjectPair || t1 < 0 || t2 < 0) return 0;
+    const g1 = teacherPairGroupId[t1];
+    if (g1 && g1 === teacherPairGroupId[t2]) {
+      return teacherPairIsGeneric[t1] ? 600 : 2500;
+    }
+    return 0;
+  };
+
+  const roleBalanceCost = (tIdx, c2, c3) => {
+    if (!rules.balanceRoles || !teacherActiveArr[tIdx]) return 0;
+    const diff2 = c2 - teacherTargetGt2Arr[tIdx];
+    let c = 2200 * diff2 * diff2;
+    if (c3 > 1) c += 1800 * (c3 - 1) * (c3 - 1);
+    return c;
+  };
+
   let bestSol = null;
   let bestCost = Infinity;
 
@@ -529,7 +514,6 @@ export function scheduleCouncil(council, options = {}) {
     const rng = createRng(baseSeed + attempt * 7919);
     const sol = sessionInfos.map((info) => new Array(info.slots.length).fill(null));
 
-    // Tracking state across sessions for constructive pass
     const roomVisits = new Map();
     const pairs = new Map();
     const gt2Counts = new Map();
@@ -569,7 +553,6 @@ export function scheduleCouncil(council, options = {}) {
       const placedSet = new Set(sol[sIdx].filter(Boolean));
       const unplaced = info.activeTeachers.filter((t) => !placedSet.has(t.id));
 
-      // Place health-limited teachers first so they get their allowed rooms!
       const weakFirst = shuffled(
         unplaced.filter((t) => t.healthLimited && t.allowedRooms?.length > 0),
         rng
@@ -580,8 +563,6 @@ export function scheduleCouncil(council, options = {}) {
       );
       const orderedTeachers = [...weakFirst, ...others];
 
-      // Shuffle open slot order slightly for diversity, while prioritizing GT1 before GT2 for weak-health?
-      // Actually evaluating all open slots per teacher picks the minimum-cost slot directly!
       for (const t of orderedTeachers) {
         let bestSlotIdx = -1;
         let minSlotCost = Infinity;
@@ -616,7 +597,6 @@ export function scheduleCouncil(council, options = {}) {
                 sc += sl.role === 'GT1' ? 3200 : 1100;
               }
             }
-            // Check partner if already assigned in this room
             const rs = info.roomSlots.get(sl.roomId);
             const partnerSlot = sl.role === 'GT1' ? rs?.gt2Slot : rs?.gt1Slot;
             if (partnerSlot !== undefined && sol[sIdx][partnerSlot]) {
@@ -644,7 +624,6 @@ export function scheduleCouncil(council, options = {}) {
               const after = (cur2 + 1 - tgt2) ** 2;
               sc += 2200 * (after - before);
             } else if (sl.role === 'GT1') {
-              // Slight reward for GT1 if currently over-indexed on GT2
               if (cur2 > tgt2) sc -= 200;
             } else if (sl.role === 'GT3') {
               const cur3 = gt3Counts.get(t.id) || 0;
@@ -652,7 +631,6 @@ export function scheduleCouncil(council, options = {}) {
             }
           }
 
-          // Tiny jitter tie-breaker
           sc += rng() * 0.5;
 
           if (sc < minSlotCost) {
@@ -683,39 +661,203 @@ export function scheduleCouncil(council, options = {}) {
       }
     }
 
-    // Phase 2: Fast local search (2-opt pairwise swaps within each session)
-    let currentCost = computeTotalCost(sol);
-    let improved = true;
-    let passes = 0;
-    while (improved && passes < 30 && currentCost > 0) {
-      improved = false;
-      passes++;
-      for (let sIdx = 0; sIdx < sessionInfos.length; sIdx++) {
-        const info = sessionInfos[sIdx];
-        const unpinnedIndices = [];
-        for (let i = 0; i < info.slots.length; i++) {
-          if (!info.slots[i].pinnedTeacherId && sol[sIdx][i] !== null) {
-            unpinnedIndices.push(i);
+    // Phase 2: O(1) incremental 2-opt local search within each session
+    const solIdx = sessionInfos.map((info, sIdx) => {
+      const arr = new Int32Array(info.slots.length);
+      for (let i = 0; i < info.slots.length; i++) {
+        const tid = sol[sIdx][i];
+        arr[i] = tid ? (teacherIdxMap.get(tid) ?? -1) : -1;
+      }
+      return arr;
+    });
+
+    const roomVisitCnt = new Uint16Array(Math.max(1, T * R));
+    const pairCnt = new Uint16Array(Math.max(1, T * T));
+    const gt2Cnt = new Uint16Array(T);
+    const gt3Cnt = new Uint16Array(T);
+    let currentCost = 0;
+
+    // Seed incremental counters & compute exact initial total cost
+    for (let sIdx = 0; sIdx < S; sIdx++) {
+      const info = sessionInfos[sIdx];
+      const arr = solIdx[sIdx];
+      for (let i = 0; i < info.slots.length; i++) {
+        const tIdx = arr[i];
+        if (tIdx < 0) continue;
+        const sl = info.slots[i];
+        if (sl.roleCode === 2) gt2Cnt[tIdx]++;
+        else if (sl.roleCode === 3) gt3Cnt[tIdx]++;
+        if (sl.gRoomIdx >= 0) {
+          currentCost += singleSlotCost(sIdx, tIdx, sl.roleCode, sl.gRoomIdx);
+          if (rules.noRoomRepeat) {
+            const rv = tIdx * R + sl.gRoomIdx;
+            const prev = roomVisitCnt[rv];
+            if (prev > 0) currentCost += 12000 * prev;
+            roomVisitCnt[rv] = prev + 1;
           }
         }
-        // Check swaps
-        for (let a = 0; a < unpinnedIndices.length; a++) {
-          const idxA = unpinnedIndices[a];
-          for (let b = a + 1; b < unpinnedIndices.length; b++) {
-            const idxB = unpinnedIndices[b];
-            // Swap
-            const tmp = sol[sIdx][idxA];
-            sol[sIdx][idxA] = sol[sIdx][idxB];
-            sol[sIdx][idxB] = tmp;
+      }
+      for (const [, rs] of info.roomSlots.entries()) {
+        if (rs.gt1Slot === undefined || rs.gt2Slot === undefined) continue;
+        const t1 = arr[rs.gt1Slot];
+        const t2 = arr[rs.gt2Slot];
+        if (t1 < 0 || t2 < 0) continue;
+        if (rules.noPairRepeat) {
+          const pIdx = t1 < t2 ? t1 * T + t2 : t2 * T + t1;
+          const prevP = pairCnt[pIdx];
+          if (prevP > 0) currentCost += 9000 * prevP;
+          pairCnt[pIdx] = prevP + 1;
+        }
+        currentCost += pairSubjectCost(t1, t2);
+      }
+    }
+    for (let tIdx = 0; tIdx < T; tIdx++) {
+      currentCost += roleBalanceCost(tIdx, gt2Cnt[tIdx], gt3Cnt[tIdx]);
+    }
 
-            const newCost = computeTotalCost(sol);
-            if (newCost < currentCost - 1e-6) {
-              currentCost = newCost;
+    const evalSwapDelta = (sIdx, idxA, idxB) => {
+      const info = sessionInfos[sIdx];
+      const arr = solIdx[sIdx];
+      const tA = arr[idxA];
+      const tB = arr[idxB];
+      if (tA === tB || tA < 0 || tB < 0) return 0;
+
+      const slA = info.slots[idxA];
+      const slB = info.slots[idxB];
+      let delta = 0;
+
+      // 1) Single-slot (weak health + own subject)
+      delta -= singleSlotCost(sIdx, tA, slA.roleCode, slA.gRoomIdx);
+      delta -= singleSlotCost(sIdx, tB, slB.roleCode, slB.gRoomIdx);
+      delta += singleSlotCost(sIdx, tB, slA.roleCode, slA.gRoomIdx);
+      delta += singleSlotCost(sIdx, tA, slB.roleCode, slB.gRoomIdx);
+
+      // 2) Room repeat
+      if (rules.noRoomRepeat && slA.gRoomIdx !== slB.gRoomIdx) {
+        if (slA.gRoomIdx >= 0) {
+          delta -= 12000 * (roomVisitCnt[tA * R + slA.gRoomIdx] - 1);
+          delta += 12000 * roomVisitCnt[tB * R + slA.gRoomIdx];
+        }
+        if (slB.gRoomIdx >= 0) {
+          delta -= 12000 * (roomVisitCnt[tB * R + slB.gRoomIdx] - 1);
+          delta += 12000 * roomVisitCnt[tA * R + slB.gRoomIdx];
+        }
+      }
+
+      // 3) Pair repeat + same-subject pair
+      const partnerA = info.slotPartner[idxA];
+      const partnerB = info.slotPartner[idxB];
+      if (partnerA !== idxB) {
+        const pA = partnerA >= 0 ? arr[partnerA] : -1;
+        const pB = partnerB >= 0 ? arr[partnerB] : -1;
+        if (pA >= 0) {
+          if (rules.noPairRepeat) {
+            const oldIdx = tA < pA ? tA * T + pA : pA * T + tA;
+            const newIdx = tB < pA ? tB * T + pA : pA * T + tB;
+            delta -= 9000 * (pairCnt[oldIdx] - 1);
+            delta += 9000 * pairCnt[newIdx];
+          }
+          delta -= pairSubjectCost(tA, pA);
+          delta += pairSubjectCost(tB, pA);
+        }
+        if (pB >= 0) {
+          if (rules.noPairRepeat) {
+            const oldIdx = tB < pB ? tB * T + pB : pB * T + tB;
+            const newIdx = tA < pB ? tA * T + pB : pB * T + tA;
+            delta -= 9000 * (pairCnt[oldIdx] - 1);
+            delta += 9000 * pairCnt[newIdx];
+          }
+          delta -= pairSubjectCost(tB, pB);
+          delta += pairSubjectCost(tA, pB);
+        }
+      }
+
+      // 4) Role balance
+      if (rules.balanceRoles && slA.roleCode !== slB.roleCode) {
+        const a2 = gt2Cnt[tA], a3 = gt3Cnt[tA];
+        const b2 = gt2Cnt[tB], b3 = gt3Cnt[tB];
+        const na2 = a2 - (slA.roleCode === 2 ? 1 : 0) + (slB.roleCode === 2 ? 1 : 0);
+        const na3 = a3 - (slA.roleCode === 3 ? 1 : 0) + (slB.roleCode === 3 ? 1 : 0);
+        const nb2 = b2 - (slB.roleCode === 2 ? 1 : 0) + (slA.roleCode === 2 ? 1 : 0);
+        const nb3 = b3 - (slB.roleCode === 3 ? 1 : 0) + (slA.roleCode === 3 ? 1 : 0);
+        delta -= roleBalanceCost(tA, a2, a3) + roleBalanceCost(tB, b2, b3);
+        delta += roleBalanceCost(tA, na2, na3) + roleBalanceCost(tB, nb2, nb3);
+      }
+
+      return delta;
+    };
+
+    const applySwap = (sIdx, idxA, idxB) => {
+      const info = sessionInfos[sIdx];
+      const arr = solIdx[sIdx];
+      const tA = arr[idxA];
+      const tB = arr[idxB];
+      const slA = info.slots[idxA];
+      const slB = info.slots[idxB];
+
+      if (rules.noRoomRepeat && slA.gRoomIdx !== slB.gRoomIdx) {
+        if (slA.gRoomIdx >= 0) {
+          roomVisitCnt[tA * R + slA.gRoomIdx]--;
+          roomVisitCnt[tB * R + slA.gRoomIdx]++;
+        }
+        if (slB.gRoomIdx >= 0) {
+          roomVisitCnt[tB * R + slB.gRoomIdx]--;
+          roomVisitCnt[tA * R + slB.gRoomIdx]++;
+        }
+      }
+
+      const partnerA = info.slotPartner[idxA];
+      const partnerB = info.slotPartner[idxB];
+      if (rules.noPairRepeat && partnerA !== idxB) {
+        const pA = partnerA >= 0 ? arr[partnerA] : -1;
+        const pB = partnerB >= 0 ? arr[partnerB] : -1;
+        if (pA >= 0) {
+          pairCnt[tA < pA ? tA * T + pA : pA * T + tA]--;
+          pairCnt[tB < pA ? tB * T + pA : pA * T + tB]++;
+        }
+        if (pB >= 0) {
+          pairCnt[tB < pB ? tB * T + pB : pB * T + tB]--;
+          pairCnt[tA < pB ? tA * T + pB : pB * T + tA]++;
+        }
+      }
+
+      if (slA.roleCode !== slB.roleCode) {
+        if (slA.roleCode === 2) { gt2Cnt[tA]--; gt2Cnt[tB]++; }
+        else if (slA.roleCode === 3) { gt3Cnt[tA]--; gt3Cnt[tB]++; }
+        if (slB.roleCode === 2) { gt2Cnt[tB]--; gt2Cnt[tA]++; }
+        else if (slB.roleCode === 3) { gt3Cnt[tB]--; gt3Cnt[tA]++; }
+      }
+
+      arr[idxA] = tB;
+      arr[idxB] = tA;
+    };
+
+    const unpinnedBySession = sessionInfos.map((info, sIdx) => {
+      const list = [];
+      for (let i = 0; i < info.slots.length; i++) {
+        if (!info.slots[i].pinnedTeacherId && solIdx[sIdx][i] >= 0) {
+          list.push(i);
+        }
+      }
+      return list;
+    });
+
+    let improved = true;
+    let passes = 0;
+    while (improved && passes < 20 && currentCost > 0) {
+      improved = false;
+      passes++;
+      for (let sIdx = 0; sIdx < S; sIdx++) {
+        const unpinned = unpinnedBySession[sIdx];
+        for (let a = 0; a < unpinned.length; a++) {
+          const idxA = unpinned[a];
+          for (let b = a + 1; b < unpinned.length; b++) {
+            const idxB = unpinned[b];
+            const delta = evalSwapDelta(sIdx, idxA, idxB);
+            if (delta < -1e-6) {
+              applySwap(sIdx, idxA, idxB);
+              currentCost += delta;
               improved = true;
-            } else {
-              // Revert
-              sol[sIdx][idxB] = sol[sIdx][idxA];
-              sol[sIdx][idxA] = tmp;
             }
           }
         }
@@ -724,9 +866,11 @@ export function scheduleCouncil(council, options = {}) {
 
     if (currentCost < bestCost) {
       bestCost = currentCost;
-      bestSol = sol.map((arr) => [...arr]);
+      bestSol = sessionInfos.map((info, sIdx) =>
+        Array.from(solIdx[sIdx], (tIdx) => (tIdx >= 0 ? teachers[tIdx].id : null))
+      );
     }
-    if (bestCost === 0) break;
+    if (bestCost <= 0) break;
   }
 
   // Convert bestSol into structured schedule object

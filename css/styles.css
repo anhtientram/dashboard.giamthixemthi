@@ -82,7 +82,7 @@ body {
   font-weight: 600;
   font-size: 13px;
   cursor: pointer;
-  transition: all 0.15s;
+  transition: background-color 0.12s, border-color 0.12s, color 0.12s;
 }
 .council-tab:hover { border-color: var(--primary); color: var(--primary); }
 .council-tab.active {
@@ -231,7 +231,7 @@ input:focus, select:focus, textarea:focus {
   padding: 20px;
   text-align: center;
   cursor: pointer;
-  transition: all 0.15s;
+  transition: background-color 0.12s, border-color 0.12s, color 0.12s;
 }
 .dropzone:hover, .dropzone.dragover {
   border-color: var(--primary);
@@ -247,6 +247,7 @@ input:focus, select:focus, textarea:focus {
   border-radius: 10px;
   max-height: 540px;
   overflow-y: auto;
+  contain: layout style;
 }
 .data-table {
   width: 100%;
@@ -384,11 +385,67 @@ input:focus, select:focus, textarea:focus {
   background: #fef2f2;
   border-color: #fca5a5;
 }
-.slot-select {
+.slot-trigger {
   flex: 1;
-  min-width: 170px;
-  padding: 4px 6px !important;
-  font-size: 12.5px !important;
+  min-width: 190px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--text);
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.12s, background-color 0.12s;
+}
+.slot-trigger:hover {
+  border-color: var(--primary);
+  background: #f8fbff;
+}
+.slot-trigger-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.slot-name { font-weight: 600; }
+.slot-subj { color: var(--muted); font-size: 11.5px; }
+.slot-empty { color: #94a3b8; }
+.slot-caret { color: #64748b; font-size: 11px; flex-shrink: 0; }
+
+.picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.picker-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  font-size: 13px;
+}
+.picker-item:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.picker-item.active {
+  border-color: var(--primary);
+  background: #eff6ff;
 }
 .icon-btn {
   border: 1px solid var(--border-strong);
@@ -449,6 +506,7 @@ input:focus, select:focus, textarea:focus {
   border-radius: 10px;
   overflow: auto;
   max-height: 760px;
+  contain: layout style;
 }
 .a4-sheet {
   background: #fff;

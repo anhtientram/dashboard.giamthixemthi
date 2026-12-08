@@ -174,12 +174,25 @@ function parseMatrixSheet(sheet, detection, excludedSpec = '13') {
   const maxCol = Math.min(sheet.maxCol, colGhiChu ? colGhiChu - 1 : sheet.maxCol);
 
   // Extract metadata from top rows
+  let orgLine1 = '';
+  let orgLine2 = '';
+  let orgLine3 = '';
   let examTitle = '';
   let subtitle = '';
   let schoolYear = '';
   let decisionText = '';
   let sessionTimeInfo = '* BUỔI SÁNG: (Bắt đầu từ: 7g00)';
   let arrivalNote = '- Giám thị có mặt tại hội đồng thi đúng giờ quy định';
+
+  for (let r = 1; r <= Math.min(3, headerRow - 1); r++) {
+    const valA = String(acc.getRaw(r, 1) || '').trim();
+    const upA = stripAccentsUpper(valA);
+    if (valA && !upA.includes('CỘNG HOÀ') && !upA.includes('ĐỘC LẬP')) {
+      if (r === 1) orgLine1 = valA;
+      else if (r === 2) orgLine2 = valA;
+      else if (r === 3) orgLine3 = valA;
+    }
+  }
 
   for (let r = 1; r < headerRow; r++) {
     for (let c = 1; c <= maxCol; c++) {
@@ -450,7 +463,12 @@ function parseMatrixSheet(sheet, detection, excludedSpec = '13') {
     });
   }
 
-  return { teachers, councils };
+  const orgHeader =
+    orgLine1 || orgLine2 || orgLine3
+      ? { orgLine1, orgLine2, orgLine3 }
+      : null;
+
+  return { teachers, councils, orgHeader };
 }
 
 /**
@@ -567,10 +585,14 @@ export async function importTeacherWorkbook(arrayBuffer, filename = '', options 
     }
   };
 
+  let detectedOrgHeader = null;
   for (const sheet of wb.sheets) {
     const matrixDet = detectMatrixSheet(sheet);
     if (matrixDet) {
       const parsed = parseMatrixSheet(sheet, matrixDet, excludedSpec);
+      if (!detectedOrgHeader && parsed.orgHeader) {
+        detectedOrgHeader = parsed.orgHeader;
+      }
       parsed.teachers.forEach(addMasterTeacher);
       allCouncils.push(...parsed.councils);
     }
@@ -581,6 +603,7 @@ export async function importTeacherWorkbook(arrayBuffer, filename = '', options 
       mode: 'matrix',
       teachers: Array.from(masterMap.values()),
       councils: allCouncils,
+      orgHeader: detectedOrgHeader,
     };
   }
 
