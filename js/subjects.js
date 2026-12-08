@@ -181,6 +181,69 @@ export function formatFullName(ho, ten) {
   return h || t;
 }
 
+const VI_TONE_PAIRS = [
+  ['hòa', 'hoà'], ['hóa', 'hoá'], ['hỏa', 'hoả'], ['hõa', 'hoã'], ['họa', 'hoạ'],
+  ['tòa', 'toà'], ['tóa', 'toá'], ['tỏa', 'toả'], ['tõa', 'toã'], ['tọa', 'toạ'],
+  ['xòa', 'xoà'], ['xóa', 'xoá'], ['xỏa', 'xoả'], ['xõa', 'xoã'], ['xọa', 'xoạ'],
+  ['lòa', 'loà'], ['lóa', 'loá'], ['lỏa', 'loả'], ['lõa', 'loã'], ['lọa', 'loạ'],
+  ['khóa', 'khoá'], ['khỏa', 'khoả'], ['khoa', 'khoa'],
+  ['dọa', 'doạ'], ['ngọa', 'ngoạ'], ['đọa', 'đoạ'], ['thỏa', 'thoả'], ['soạn', 'soạn'],
+  ['hòe', 'hoè'], ['hóe', 'hoé'], ['hỏe', 'hoẻ'], ['hõe', 'hoẽ'], ['họe', 'hoẹ'],
+  ['lòe', 'loè'], ['lóe', 'loé'], ['lỏe', 'loẻ'], ['lõe', 'loẽ'], ['lọe', 'loẹ'],
+  ['xòe', 'xoè'], ['xóe', 'xoé'], ['xỏe', 'xoẻ'], ['xõe', 'xoẽ'], ['xọe', 'xoẹ'],
+  ['khòe', 'khoè'], ['khóe', 'khoé'], ['khỏe', 'khoẻ'],
+  ['thùy', 'thuỳ'], ['thúy', 'thuý'], ['thủy', 'thuỷ'], ['thũy', 'thuỹ'], ['thụy', 'thuỵ'],
+  ['hùy', 'huỳ'], ['húy', 'huý'], ['hủy', 'huỷ'], ['hũy', 'huỹ'], ['hụy', 'huỵ'],
+  ['lùy', 'luỳ'], ['lúy', 'luý'], ['lủy', 'luỷ'], ['lũy', 'luỹ'], ['lụy', 'luỵ'],
+  ['qùy', 'quỳ'], ['qúy', 'quý'], ['qủy', 'quỷ'], ['qũy', 'quỹ'], ['qụy', 'quỵ'],
+  ['tùy', 'tuỳ'], ['túy', 'tuý'], ['tủy', 'tuỷ'], ['tũy', 'tuỹ'], ['tụy', 'tuỵ'],
+  ['ngụy', 'nguỵ'], ['ngúy', 'nguý'], ['nụy', 'nuỵ'], ['suy', 'suy'],
+  ['òa', 'oà'], ['óa', 'oá'], ['ỏa', 'oả'], ['õa', 'oã'], ['ọa', 'oạ'],
+  ['òe', 'oè'], ['óe', 'oé'], ['ỏe', 'oẻ'], ['õe', 'oẽ'], ['ọe', 'oẹ'],
+  ['ùy', 'uỳ'], ['úy', 'uý'], ['ủy', 'uỷ'], ['ũy', 'uỹ'], ['ụy', 'uỵ'],
+];
+
+/**
+ * Standardizes Vietnamese diphthong tone placement (old/new style) in lowercase or mixed case.
+ */
+export function normalizeViTone(str) {
+  let out = String(str || '').normalize('NFC');
+  for (const [modern, oldStyle] of VI_TONE_PAIRS) {
+    out = out.replaceAll(modern, oldStyle).replaceAll(modern.toUpperCase(), oldStyle.toUpperCase());
+  }
+  return out;
+}
+
+/**
+ * Canonical lowercase Vietnamese person name for reliable cross-file matching
+ * (NFC + unified tone placement + collapsed spaces).
+ */
+export function normalizeViName(str) {
+  return normalizeViTone(str).replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/**
+ * Normalizes teacher classification into: 'Biên chế' | 'Nhân viên' | 'Thỉnh giảng'.
+ */
+export function normalizeCategory(raw) {
+  const up = stripAccentsUpper(raw);
+  if (!up) return 'Biên chế';
+  if (up.includes('THỈNH GIẢNG') || up.includes('THINH GIANG') || up === 'TG') return 'Thỉnh giảng';
+  if (up.includes('NHÂN VIÊN') || up.includes('NHAN VIEN') || up === 'NV') return 'Nhân viên';
+  if (up.includes('BIÊN CHẾ') || up.includes('BIEN CHE') || up === 'BC') return 'Biên chế';
+  return cleanSubjectLabel(raw) || 'Biên chế';
+}
+
+/**
+ * Normalizes teacher role into: 'VP' | 'GS' | 'GT'.
+ */
+export function normalizeRole(raw) {
+  const up = stripAccentsUpper(raw);
+  if (up === 'VP' || up.includes('VĂN PHÒNG') || up.includes('VAN PHONG')) return 'VP';
+  if (up === 'GS' || up.includes('GIÁM SÁT') || up.includes('GIAM SAT')) return 'GS';
+  return 'GT';
+}
+
 /**
  * Natural sort comparator for room names: P1, P2, ..., P10, P11, P14, CN1, CN2, HT1, HT2, P201...
  */

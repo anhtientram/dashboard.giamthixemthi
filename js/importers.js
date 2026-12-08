@@ -5,6 +5,8 @@ import {
   cleanSubjectLabel,
   compareRoomNames,
   formatFullName,
+  normalizeCategory,
+  normalizeRole,
   splitVietnameseName,
   stripAccentsUpper,
 } from './subjects.js';
@@ -153,6 +155,7 @@ function detectMatrixSheet(sheet) {
     let colMon = 0;
     let colNgay = 0;
     let colGhiChu = 0;
+    let isMasterRosterHeader = false;
     for (let c = 1; c <= Math.min(30, sheet.maxCol); c++) {
       const val = stripAccentsUpper(acc.getMerged(r, c));
       if (!val) continue;
@@ -161,8 +164,21 @@ function detectMatrixSheet(sheet) {
       else if (val === 'MÔN' || val === 'MON' || val === 'MÔN DẠY') colMon = c;
       else if (val.includes('NGÀY COI') || val.includes('NGAY COI')) colNgay = c;
       else if (val === 'GHI' || val === 'GHI CHÚ' || val === 'GHI CHU') colGhiChu = c;
+      else if (
+        val.includes('VAI TRÒ') ||
+        val.includes('VAI TRO') ||
+        val.includes('SỨC KHOẺ') ||
+        val.includes('SUC KHOE') ||
+        val.includes('PHÒNG ƯU TIÊN') ||
+        val.includes('PHONG UU TIEN') ||
+        val.includes('PHÂN LOẠI') ||
+        val.includes('PHAN LOAI')
+      ) {
+        isMasterRosterHeader = true;
+      }
     }
-    if (colHo && colTen && colMon) {
+    if (isMasterRosterHeader) continue;
+    if (colHo && colTen && colMon && colNgay > colMon) {
       return { headerRow: r, colHo, colTen, colMon, colNgay, colGhiChu, acc };
     }
   }
@@ -495,6 +511,7 @@ function parseSimpleRosterRows(rows2D, sheetName = 'Hội đồng thi') {
       else if (up.includes('SỨC KHOẺ') || up.includes('SUC KHOE') || up.includes('YẾU')) found.health = cIdx;
       else if (up.includes('PHÒNG ƯU TIÊN') || up.includes('PHONG UU TIEN')) found.allowedRooms = cIdx;
       else if (up.includes('GHI CHÚ') || up.includes('GHI CHU')) found.note = cIdx;
+      else if (up.includes('PHÂN LOẠI') || up.includes('PHAN LOAI')) found.category = cIdx;
     });
     if ((found.fullName !== undefined || (found.ho !== undefined && found.ten !== undefined)) && Object.keys(found).length >= 2) {
       headerIdx = r;
@@ -525,6 +542,9 @@ function parseSimpleRosterRows(rows2D, sheetName = 'Hội đồng thi') {
 
     const subject = colMap.subject !== undefined ? cleanSubjectLabel(row[colMap.subject]) : 'Khác';
     const roleRaw = colMap.role !== undefined ? stripAccentsUpper(row[colMap.role]) : '';
+    const role = normalizeRole(roleRaw);
+    const categoryRaw = colMap.category !== undefined ? String(row[colMap.category] || '').trim() : '';
+    const category = normalizeCategory(categoryRaw || (roleRaw.includes('NV') ? 'Nhân viên' : 'Biên chế'));
     const healthRaw = colMap.health !== undefined ? stripAccentsUpper(row[colMap.health]) : '';
     const healthLimited =
       healthRaw === 'X' ||
@@ -547,9 +567,12 @@ function parseSimpleRosterRows(rows2D, sheetName = 'Hội đồng thi') {
       ho,
       ten,
       subject: subject || 'Khác',
-      defaultDuty: roleRaw.includes('VP') ? 'VP' : roleRaw.includes('GIÁM SÁT') || roleRaw === 'GS' ? 'GS' : 'x',
+      role,
+      category,
+      defaultDuty: role === 'VP' ? 'VP' : role === 'GS' ? 'GS' : 'x',
       healthLimited,
       allowedRooms,
+      allowedRoomNames: [...allowedRooms],
       note,
     });
   }
@@ -638,10 +661,10 @@ export async function importTeacherWorkbook(arrayBuffer, filename = '', options 
  */
 export async function generateBlankTeacherTemplateXlsx() {
   const sampleRows = [
-    [1, 'Nguyễn Văn', 'AN', 'Toán', 'GT', '', '', ''],
-    [2, 'Trần Thị', 'BÌNH', 'Văn', 'GT', '', '', ''],
-    [3, 'Lê Hoàng', 'CƯỜNG', 'Lý', 'GT', 'x', 'P1, P2, P3, P4', 'Sức khoẻ yếu - tầng trệt'],
-    [4, 'Phạm Minh', 'DUNG', 'Học vụ', 'VP', '', '', 'Trực văn phòng'],
+    [1, 'Nguyễn Văn', 'AN', 'Toán', 'GT', '', '', '', 'Biên chế'],
+    [2, 'Trần Thị', 'BÌNH', 'Văn', 'GT', '', '', '', 'Thỉnh giảng'],
+    [3, 'Lê Hoàng', 'CƯỜNG', 'Lý', 'GT', 'x', 'P1, P2, P3, P4', 'Sức khoẻ yếu - tầng trệt', 'Biên chế'],
+    [4, 'Phạm Minh', 'DUNG', 'Học vụ', 'VP', '', '', 'Trực văn phòng', 'Nhân viên'],
   ];
 
   const rows = [
@@ -654,7 +677,7 @@ export async function generateBlankTeacherTemplateXlsx() {
     {
       height: 18,
       cells: {
-        1: { v: 'Ghi chú: Cột "Vai trò" điền GT, VP hoặc GS. Cột "Sức khoẻ yếu" đánh dấu x nếu cần ưu tiên phòng tầng trệt.', s: 'note' },
+        1: { v: 'Ghi chú: Cột "Vai trò" điền GT, VP hoặc GS. Cột "Phân loại" điền Biên chế, Nhân viên hoặc Thỉnh giảng. Cột "Sức khoẻ yếu" đánh dấu x nếu cần ưu tiên phòng tầng trệt.', s: 'note' },
       },
     },
     {
@@ -668,6 +691,7 @@ export async function generateBlankTeacherTemplateXlsx() {
         6: { v: 'SỨC KHOẺ YẾU', s: 'th' },
         7: { v: 'PHÒNG ƯU TIÊN', s: 'th' },
         8: { v: 'GHI CHÚ', s: 'th' },
+        9: { v: 'Phân loại', s: 'th' },
       },
     },
     ...sampleRows.map((r) => ({
@@ -681,6 +705,7 @@ export async function generateBlankTeacherTemplateXlsx() {
         6: { v: r[5], s: 'tdCenter' },
         7: { v: r[6], s: 'tdCenter' },
         8: { v: r[7], s: 'tdLeft' },
+        9: { v: r[8], s: 'tdCenter' },
       },
     })),
   ];
@@ -694,13 +719,14 @@ export async function generateBlankTeacherTemplateXlsx() {
           { width: 22 },
           { width: 14 },
           { width: 14 },
-          { width: 12 },
+          { width: 11 },
           { width: 14 },
-          { width: 18 },
-          { width: 28 },
+          { width: 22 },
+          { width: 26 },
+          { width: 15 },
         ],
         rows,
-        merges: ['A1:H1', 'A2:H2'],
+        merges: ['A1:I1', 'A2:I2'],
         pageSetup: { orientation: 'landscape' },
       },
     ],
@@ -793,7 +819,7 @@ export async function importRoomsFromExcel(arrayBuffer, filename = '') {
 }
 
 let _pdfJsPromise = null;
-async function ensurePdfJs() {
+export async function ensurePdfJs() {
   if (window.pdfjsLib) return window.pdfjsLib;
   if (_pdfJsPromise) return _pdfJsPromise;
 
