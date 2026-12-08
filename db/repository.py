@@ -5,10 +5,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from .adapters import DatabaseAdapter, SYNC_TABLE_ORDER, TABLE_COLUMNS, TABLE_PRIMARY_KEY
+
+
+class StateConflictError(Exception):
+    """Raised when a client attempts to overwrite newer server state or wipe teachers."""
+
+    def __init__(self, reason: str, server_revision: int, server_updated_at: str, bundle: Dict[str, Any]):
+        super().__init__(reason)
+        self.reason = reason
+        self.server_revision = server_revision
+        self.server_updated_at = server_updated_at
+        self.bundle = bundle
 
 
 def _now_iso() -> str:
@@ -42,6 +54,35 @@ class ExamRepository:
     def __init__(self, primary: DatabaseAdapter, secondary: Optional[DatabaseAdapter] = None):
         self.primary = primary
         self.secondary = secondary
+        self._write_lock = threading.RLock()
+
+    def get_revision_info(self) -> Dict[str, Any]:
+        rows = self.primary.query_all(
+            "SELECT key_name, value_json FROM app_settings WHERE key_name IN ('state_revision', 'state_updated_at')"
+        )
+        kv = {r["key_name"]: _jload(r["value_json"], None) for r in rows}
+        cnt_rows = self.primary.query_all("SELECT COUNT(*) AS cnt FROM teachers")
+        t_cnt = int(cnt_rows[0].get("cnt") or 0) if cnt_rows else 0
+        try:
+            rev = int(kv.get("state_revision") or 0)
+        except (TypeError, ValueError):
+            rev = 0
+        return {
+            "revision": rev,
+            "updatedAt": str(kv.get("state_updated_at") or ""),
+            "teacherCount": t_cnt,
+        }
+
+    def _bump_revision_on(self, db: DatabaseAdapter, new_rev: int, now: str) -> None:
+        db.upsert_rows(
+            "app_settings",
+            TABLE_COLUMNS["app_settings"],
+            "key_name",
+            [
+                ("state_revision", _jdump(new_rev), now),
+                ("state_updated_at", _jdump(now), now),
+            ],
+        )
 
     # ------------------------------------------------------------------
     # BUNDLE LOAD (12 normalized tables -> masterDb, smartMeta, smartExam, classicState)
@@ -270,7 +311,14 @@ class ExamRepository:
                 "adjustments": adjustments,
             }
 
+        try:
+            rev = int(settings.get("state_revision") or 0)
+        except (TypeError, ValueError):
+            rev = 0
+
         return {
+            "revision": rev,
+            "updatedAt": str(settings.get("state_updated_at") or ""),
             "masterDb": master_db,
             "smartMeta": smart_meta,
             "smartExam": smart_exam,
@@ -289,8 +337,14 @@ class ExamRepository:
     # ------------------------------------------------------------------
     # BUNDLE SAVE (JS bundle -> 12 normalized SQL tables)
     # ------------------------------------------------------------------
-    def _save_to(self, db: DatabaseAdapter, bundle: Dict[str, Any]) -> None:
-        now = _now_iso()
+    def _save_to(
+        self,
+        db: DatabaseAdapter,
+        bundle: Dict[str, Any],
+        new_revision: Optional[int] = None,
+        saved_at: Optional[str] = None,
+    ) -> None:
+        now = saved_at or _now_iso()
         master_db = bundle.get("masterDb") or {}
         smart_meta = bundle.get("smartMeta") or {}
         smart_exam = bundle.get("smartExam")
@@ -302,6 +356,9 @@ class ExamRepository:
             ("auth", _jdump(smart_meta.get("auth") or {"role": "admin", "userName": "Quản trị viên", "adminPin": ""}), now),
             ("ai_settings", _jdump(smart_meta.get("aiSettings") or {"geminiApiKey": ""}), now),
         ]
+        if new_revision is not None:
+            settings_rows.append(("state_revision", _jdump(int(new_revision)), now))
+            settings_rows.append(("state_updated_at", _jdump(now), now))
         if smart_exam and smart_exam.get("id"):
             settings_rows.append(("active_exam_id", _jdump(smart_exam["id"]), now))
         if classic_state is not None:
@@ -564,24 +621,60 @@ class ExamRepository:
         db.upsert_rows("activity_logs", TABLE_COLUMNS["activity_logs"], "id", l_rows)
         db.delete_not_in("activity_logs", "id", [r[0] for r in l_rows])
 
-    def save_full_bundle(self, bundle: Dict[str, Any]) -> Dict[str, Any]:
-        self._save_to(self.primary, bundle)
-        secondary_ok = True
-        secondary_err = ""
-        if self.secondary is not None:
-            try:
-                self._save_to(self.secondary, bundle)
-            except Exception as exc:
-                secondary_ok = False
-                secondary_err = str(exc)
-        return {
-            "savedAt": _now_iso(),
-            "primaryDialect": self.primary.dialect,
-            "secondaryDialect": self.secondary.dialect if self.secondary else None,
-            "secondaryOk": secondary_ok,
-            "secondaryError": secondary_err,
-            "counts": self.primary.get_table_counts(),
-        }
+    def save_full_bundle(
+        self,
+        bundle: Dict[str, Any],
+        base_revision: Optional[int] = None,
+        force: bool = False,
+        explicit_reset: bool = False,
+    ) -> Dict[str, Any]:
+        with self._write_lock:
+            cur_info = self.get_revision_info()
+            cur_rev = cur_info["revision"]
+            cur_teachers = cur_info["teacherCount"]
+            incoming_teachers = (bundle.get("masterDb") or {}).get("teachers") or []
+
+            if not force and not explicit_reset and cur_teachers > 0 and len(incoming_teachers) == 0:
+                raise StateConflictError(
+                    "EMPTY_OVERWRITE",
+                    cur_rev,
+                    cur_info["updatedAt"],
+                    self.load_full_bundle(),
+                )
+
+            if not force and base_revision is not None:
+                try:
+                    req_rev = int(base_revision)
+                except (TypeError, ValueError):
+                    req_rev = -1
+                if req_rev < cur_rev:
+                    raise StateConflictError(
+                        "REVISION_CONFLICT",
+                        cur_rev,
+                        cur_info["updatedAt"],
+                        self.load_full_bundle(),
+                    )
+
+            new_rev = cur_rev + 1
+            now = _now_iso()
+            self._save_to(self.primary, bundle, new_revision=new_rev, saved_at=now)
+            secondary_ok = True
+            secondary_err = ""
+            if self.secondary is not None:
+                try:
+                    self._save_to(self.secondary, bundle, new_revision=new_rev, saved_at=now)
+                except Exception as exc:
+                    secondary_ok = False
+                    secondary_err = str(exc)
+            return {
+                "savedAt": now,
+                "revision": new_rev,
+                "primaryDialect": self.primary.dialect,
+                "secondaryDialect": self.secondary.dialect if self.secondary else None,
+                "secondaryOk": secondary_ok,
+                "secondaryError": secondary_err,
+                "counts": self.primary.get_table_counts(),
+            }
 
     # ------------------------------------------------------------------
     # DIRECT TEACHER REST HELPERS & ROW-LEVEL SYNC HELPERS
@@ -599,34 +692,42 @@ class ExamRepository:
         return self.primary.query_all(f"SELECT * FROM teachers{where} ORDER BY code ASC, ten ASC", params)
 
     def upsert_teacher(self, record: Dict[str, Any]) -> Dict[str, Any]:
-        now = _now_iso()
-        tid = str(record.get("id") or f"mt_{hashlib.sha1(now.encode()).hexdigest()[:10]}")
-        row = (
-            tid,
-            record.get("code"),
-            record.get("ho") or "",
-            record.get("ten") or "",
-            record.get("subject") or "Khác",
-            record.get("role") or "GT",
-            record.get("category") or "Biên chế",
-            1 if record.get("healthLimited") else 0,
-            _jdump(record.get("allowedRoomNames") or []),
-            record.get("note") or "",
-            record.get("createdAt") or now,
-            now,
-        )
-        for db in [d for d in (self.primary, self.secondary) if d is not None]:
-            db.upsert_rows("teachers", TABLE_COLUMNS["teachers"], "id", [row])
-        return {"id": tid, "updatedAt": now}
+        with self._write_lock:
+            now = _now_iso()
+            tid = str(record.get("id") or f"mt_{hashlib.sha1(now.encode()).hexdigest()[:10]}")
+            row = (
+                tid,
+                record.get("code"),
+                record.get("ho") or "",
+                record.get("ten") or "",
+                record.get("subject") or "Khác",
+                record.get("role") or "GT",
+                record.get("category") or "Biên chế",
+                1 if record.get("healthLimited") else 0,
+                _jdump(record.get("allowedRoomNames") or []),
+                record.get("note") or "",
+                record.get("createdAt") or now,
+                now,
+            )
+            new_rev = self.get_revision_info()["revision"] + 1
+            for db in [d for d in (self.primary, self.secondary) if d is not None]:
+                db.upsert_rows("teachers", TABLE_COLUMNS["teachers"], "id", [row])
+                self._bump_revision_on(db, new_rev, now)
+            return {"id": tid, "updatedAt": now, "revision": new_rev}
 
     def delete_teacher(self, teacher_id: str) -> int:
-        deleted = self.primary.execute("DELETE FROM teachers WHERE id = ?", (teacher_id,))
-        if self.secondary is not None:
-            try:
-                self.secondary.execute("DELETE FROM teachers WHERE id = ?", (teacher_id,))
-            except Exception:
-                pass
-        return deleted
+        with self._write_lock:
+            now = _now_iso()
+            deleted = self.primary.execute("DELETE FROM teachers WHERE id = ?", (teacher_id,))
+            new_rev = self.get_revision_info()["revision"] + 1
+            self._bump_revision_on(self.primary, new_rev, now)
+            if self.secondary is not None:
+                try:
+                    self.secondary.execute("DELETE FROM teachers WHERE id = ?", (teacher_id,))
+                    self._bump_revision_on(self.secondary, new_rev, now)
+                except Exception:
+                    pass
+            return deleted
 
     def export_raw_tables(self) -> Dict[str, List[Dict[str, Any]]]:
         return self.primary.export_all_tables(SYNC_TABLE_ORDER)

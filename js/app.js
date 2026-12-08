@@ -179,34 +179,41 @@ function getCurrentFullBundle() {
   };
 }
 
-function flushSaveState() {
-  if (_saveTimer) {
-    clearTimeout(_saveTimer);
-    _saveTimer = null;
-  }
+function saveLocalOnly() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch (e) {
     console.warn('Could not persist state:', e);
   }
+}
+
+function flushSaveState() {
+  if (_saveTimer) {
+    clearTimeout(_saveTimer);
+    _saveTimer = null;
+  }
+  saveLocalOnly();
   dbClient.flushKeepalive(getCurrentFullBundle);
 }
 
-function saveState(immediate = false) {
+function saveState(immediate = false, skipRemote = false) {
   if (immediate) {
-    flushSaveState();
+    if (_saveTimer) {
+      clearTimeout(_saveTimer);
+      _saveTimer = null;
+    }
+    saveLocalOnly();
+    if (!skipRemote) dbClient.flushKeepalive(getCurrentFullBundle);
     return;
   }
   if (_saveTimer) clearTimeout(_saveTimer);
   _saveTimer = setTimeout(() => {
     _saveTimer = null;
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch (e) {
-      console.warn('Could not persist state:', e);
-    }
+    saveLocalOnly();
   }, 280);
-  dbClient.scheduleSave(getCurrentFullBundle);
+  if (!skipRemote) {
+    dbClient.scheduleSave(getCurrentFullBundle);
+  }
 }
 
 function getActiveCouncil() {
@@ -2403,7 +2410,8 @@ function switchAppMode(mode) {
   else render();
 }
 
-function syncSmartToClassicCouncil(smartExam, masterDb) {
+function buildOfficialCouncil(smartExam, masterDb) {
+  if (!smartExam || !smartExam.assignment) return null;
   const info = smartExam.examInfo || {};
   state.appMeta.orgLine1 = info.orgLine1 ?? state.appMeta.orgLine1;
   state.appMeta.orgLine2 = info.orgLine2 ?? state.appMeta.orgLine2;
@@ -2411,11 +2419,13 @@ function syncSmartToClassicCouncil(smartExam, masterDb) {
   syncShortOrgName();
 
   const confirmedShifts = (smartExam.shifts || []).filter((s) => s.confirmed);
+  if (confirmedShifts.length === 0) return null;
+
   const allRoomNamesSet = new Set();
   confirmedShifts.forEach((s) => (s.roomList || []).forEach((r) => allRoomNamesSet.add(r)));
   const roomNames = Array.from(allRoomNamesSet).sort(compareRoomNames);
-  const rooms = roomNames.map((name) => ({
-    id: nextId('rm'),
+  const rooms = roomNames.map((name, idx) => ({
+    id: `rm_${idx + 1}_${name}`,
     name,
     studentCount: 28,
     zone: '',
@@ -2485,10 +2495,17 @@ function syncSmartToClassicCouncil(smartExam, masterDb) {
     if (dutyMatrix[id]) finalDutyMatrix[id] = dutyMatrix[id];
   });
 
-  const existingIdx = state.councils.findIndex((c) => c.id === `smart_${smartExam.id}`);
-  const syncedCouncil = {
+  const schedule = {
+    generatedAt: new Date().toISOString(),
+    seed: smartExam.assignment?.seed || 1001,
+    cost: 0,
+    rules: { ...state.rules },
+    sessions: schedSessions,
+  };
+
+  const council = {
     id: `smart_${smartExam.id}`,
-    name: `${info.councilName || 'Smart Allocation'}`,
+    name: `${info.councilName || 'Hội đồng coi thi'}`,
     cohortTitle: info.examName || info.councilName || '',
     examTitle: smartExam.formConfig?.mainTitle || 'DANH SÁCH GIÁM THỊ COI THI',
     schoolYear: info.schoolYear || '2026 - 2027',
@@ -2500,24 +2517,85 @@ function syncSmartToClassicCouncil(smartExam, masterDb) {
     sessions,
     dutyMatrix: finalDutyMatrix,
     pins: {},
-    schedule: {
-      generatedAt: new Date().toISOString(),
-      seed: smartExam.assignment?.seed || 1001,
-      cost: 0,
-      rules: { ...state.rules },
-      sessions: schedSessions,
-    },
+    schedule,
   };
 
-  if (existingIdx >= 0) state.councils[existingIdx] = syncedCouncil;
-  else state.councils.unshift(syncedCouncil);
-  state.activeCouncilId = syncedCouncil.id;
-  activeSessionTabId = syncedCouncil.sessions[0]?.id || null;
-  previewSessionFilter = activeSessionTabId || 'ALL';
-  currentStep = 5;
-  saveState(true);
-  switchAppMode('classic');
-  toast('Đã đồng bộ kết quả Lọc thông minh sang 5 Mẫu Quyết định (1A, 1B, 2, 3, 4)!');
+  return { council, schedule };
+}
+
+function syncSmartToClassicCouncil(smartExam, masterDb) {
+  const built = buildOfficialCouncil(smartExam, masterDb);
+  if (!built) {
+    toast('Vui lòng chạy đề xuất phân công ở Bước 5 trước khi xuất biểu mẫu.', 'warn');
+    return;
+  }
+  const existingIdx = state.councils.findIndex((c) => c.id === built.council.id);
+  if (existingIdx >= 0) state.councils[existingIdx] = built.council;
+  else state.councils.unshift(built.council);
+  state.activeCouncilId = built.council.id;
+  saveLocalOnly();
+  smartCtrl.goToStep(6);
+}
+
+function openSyncConflictModal(conflictInfo, applyLoadedBundle) {
+  const serverTeachersCount = conflictInfo.serverBundle?.masterDb?.teachers?.length ?? 0;
+  const localTeachersCount = smartCtrl?.getStateBundle()?.masterDb?.teachers?.length ?? 0;
+  const isEmptyWarn = conflictInfo.reason === 'EMPTY_OVERWRITE';
+
+  openModal(
+    `
+    <h3 style="margin-top:0;color:#b45309">⚠️ Phát hiện cập nhật mới từ thiết bị khác</h3>
+    <p style="font-size:13.5px;color:#334155;line-height:1.55">
+      ${
+        isEmptyWarn
+          ? `Hệ thống đã <strong>chặn ghi đè danh sách trống</strong> để bảo vệ <strong>${serverTeachersCount} giáo viên</strong> đang có trên máy chủ.`
+          : `Một thiết bị khác vừa lưu phiên bản mới hơn (Phiên bản <strong>#${conflictInfo.serverRevision}</strong> · <strong>${serverTeachersCount} GV</strong>). Máy của bạn hiện đang có <strong>${localTeachersCount} GV</strong> chưa đồng bộ.`
+      }
+    </p>
+    <p style="font-size:13px;color:#475569;margin-bottom:14px">Vui lòng chọn cách xử lý an toàn:</p>
+    <div style="display:flex;flex-direction:column;gap:8px">
+      <button class="btn btn-primary" id="cf-merge">🔀 Gộp danh sách GV cả 2 máy (Giữ đủ dữ liệu hai bên — Khuyến nghị)</button>
+      <button class="btn btn-success" id="cf-pull">📥 Tải bản mới nhất từ máy chủ (${serverTeachersCount} GV)</button>
+      <button class="btn btn-outline" id="cf-force">⬆️ Giữ nguyên bản máy tôi và lưu đè lên máy chủ</button>
+    </div>
+  `,
+    (box, close) => {
+      box.querySelector('#cf-pull').onclick = async () => {
+        if (conflictInfo.serverBundle) {
+          applyLoadedBundle(conflictInfo.serverBundle);
+          dbClient.acceptServerRevision(conflictInfo.serverRevision);
+        } else {
+          const fresh = await dbClient.pullLatestFromServer();
+          if (fresh) applyLoadedBundle(fresh);
+        }
+        close();
+        toast('Đã tải bản dữ liệu mới nhất từ máy chủ!', 'ok');
+      };
+
+      box.querySelector('#cf-merge').onclick = async () => {
+        if (conflictInfo.serverBundle) {
+          const total = smartCtrl.mergeWithServerBundle(conflictInfo.serverBundle);
+          dbClient.acceptServerRevision(conflictInfo.serverRevision);
+          const res = await dbClient.saveNow(getCurrentFullBundle(), { force: true });
+          close();
+          if (res && !res.conflict) {
+            toast(`Đã gộp an toàn và đồng bộ thành công (${total} giáo viên)!`, 'ok');
+          }
+        } else {
+          close();
+        }
+      };
+
+      box.querySelector('#cf-force').onclick = async () => {
+        dbClient.acceptServerRevision(conflictInfo.serverRevision);
+        const res = await dbClient.saveNow(getCurrentFullBundle(), { force: true, explicitReset: localTeachersCount === 0 });
+        close();
+        if (res && !res.conflict) {
+          toast('Đã lưu bản dữ liệu trên máy bạn lên máy chủ.', 'ok');
+        }
+      };
+    }
+  );
 }
 
 async function bootstrap() {
@@ -2531,16 +2609,28 @@ async function bootstrap() {
     downloadBlob,
     generateBlankTeacherTemplateXlsx,
     dbClient,
-    onSmartStateMutated: () => dbClient.scheduleSave(getCurrentFullBundle),
+    officialExport: {
+      buildAllFilesZip,
+      buildFile1A_AssignmentXlsx,
+      buildFile1B_DecisionRosterXlsx,
+      buildFile2_ExamPaperReceiptXlsx,
+      buildFile3_PaperCollectionXlsx,
+      buildFile4_AttendanceXlsx,
+      getDocOrientation,
+      getExportFilenames,
+      renderPreviewHtml,
+    },
+    buildOfficialCouncil,
+    onSmartStateMutated: (opts = {}) => dbClient.scheduleSave(getCurrentFullBundle, opts),
     getAppMeta: () => state.appMeta,
     syncOrgHeaderFromSmart: (info) => {
       state.appMeta.orgLine1 = info.orgLine1 ?? state.appMeta.orgLine1;
       state.appMeta.orgLine2 = info.orgLine2 ?? state.appMeta.orgLine2;
       state.appMeta.orgLine3 = info.orgLine3 ?? state.appMeta.orgLine3;
       syncShortOrgName();
-      saveState();
+      saveLocalOnly();
     },
-    onMasterTeachersUpdated: (masterTeachers) => {
+    onMasterTeachersUpdated: (masterTeachers, skipRemote = false) => {
       state.masterTeachers = (masterTeachers || []).map((mt) => ({
         id: mt.id,
         ho: mt.ho,
@@ -2551,7 +2641,7 @@ async function bootstrap() {
         allowedRooms: mt.allowedRoomNames || [],
         note: mt.note || '',
       }));
-      saveState();
+      saveState(false, Boolean(skipRemote));
     },
     renderRoleIndicator: () => {
       const el = document.getElementById('role-badge-text');
@@ -2560,45 +2650,68 @@ async function bootstrap() {
     syncSmartToClassicCouncil,
   });
 
-  const renderDbBadge = (status) => {
-    const el = document.getElementById('db-badge-text');
-    if (el && status) el.textContent = status.badgeText || '💾 Trình duyệt';
+  const renderSyncPill = (status) => {
+    const btn = document.getElementById('btn-sync-now');
+    const txt = document.getElementById('sync-status-text');
+    if (!btn || !txt || !status) return;
+    txt.textContent = status.syncText || 'Đã đồng bộ';
+    btn.className = `sync-pill ${status.syncTone || 'ok'}`;
   };
 
-  document.getElementById('btn-db-status').onclick = () => {
-    switchAppMode('smart');
-    smartCtrl.goToStep(7);
+  const applyLoadedBundle = (bundle) => {
+    if (bundle.classicState && Array.isArray(bundle.classicState.councils) && bundle.classicState.councils.length > 0) {
+      state = bundle.classicState;
+      if (!state.rules) state.rules = { ...DEFAULT_RULES };
+      saveLocalOnly();
+    }
+    smartCtrl.restoreStateBundle(
+      {
+        masterDb: bundle.masterDb,
+        smartMeta: bundle.smartMeta,
+        smartExam: bundle.smartExam,
+      },
+      true
+    );
   };
 
-  document.getElementById('mode-btn-smart').onclick = () => switchAppMode('smart');
-  document.getElementById('mode-btn-classic').onclick = () => switchAppMode('classic');
+  const btnSyncNow = document.getElementById('btn-sync-now');
+  if (btnSyncNow) {
+    btnSyncNow.onclick = async () => {
+      if (!dbClient.getStatus().online) {
+        toast('Đang chạy chế độ lưu cục bộ trên trình duyệt.', 'info');
+        return;
+      }
+      if (dbClient.isDirty()) {
+        await dbClient.saveNow(getCurrentFullBundle());
+      } else {
+        await dbClient.checkRemoteVersion();
+        toast('Dữ liệu đang ở phiên bản mới nhất!', 'ok');
+      }
+    };
+  }
+
   document.getElementById('btn-role-switch').onclick = () => smartCtrl.cycleQuickRole();
 
-  document.querySelectorAll('#stepper .step-btn').forEach((btn) => {
-    btn.onclick = () => {
-      currentStep = Number(btn.dataset.step);
-      render();
-    };
-  });
-
   document.getElementById('btn-load-demo').onclick = () => {
+    const curCount = smartCtrl.getStateBundle()?.masterDb?.teachers?.length || 0;
+    if (curCount > 0) {
+      const ok = window.confirm(
+        `Hiện đang có ${curCount} giáo viên trong CSDL gốc. Nạp dữ liệu mẫu sẽ thay thế danh sách hiện tại. Bạn có chắc muốn nạp dữ liệu mẫu không?`
+      );
+      if (!ok) return;
+    }
     const demo = createSyntheticDemoState();
     demo.rules = { ...DEFAULT_RULES };
-    state = demo;
-    currentStep = 1;
-    activeSessionTabId = null;
-    swapSelection = null;
-    switchAppMode('classic');
-    toast('Đã tải dữ liệu mẫu tổng hợp (60 giáo viên, 45 phòng, 4 buổi).');
+    smartCtrl.loadDemoIntoSmart(demo);
+    toast('Đã tải dữ liệu mẫu tổng hợp (60 GV · 2 ca thi · 10 phòng) & tạo sẵn 5 File QĐ!');
   };
 
   document.getElementById('btn-save-json').onclick = () => {
-    flushSaveState();
     const bundle = smartCtrl.getStateBundle();
     const payload = buildFullSmartBackupPayload(state, bundle.masterDb, bundle.smartMeta, bundle.smartExam);
     const json = JSON.stringify(payload, null, 2);
     downloadBlob(new TextEncoder().encode(json), 'Du_An_Xep_Giam_Thi_Smart.json', 'application/json');
-    toast('Đã sao lưu toàn bộ dự án & CSDL Smart ra file .json.');
+    toast('Đã sao lưu toàn bộ dự án & CSDL ra file .json.');
   };
 
   document.getElementById('input-load-json').onchange = async (e) => {
@@ -2611,9 +2724,10 @@ async function bootstrap() {
         if (parsed.classicState && Array.isArray(parsed.classicState.councils)) {
           state = parsed.classicState;
           if (!state.rules) state.rules = { ...DEFAULT_RULES };
+          saveLocalOnly();
         }
-        smartCtrl.restoreStateBundle(parsed);
-        toast('Đã khôi phục trọn bộ dự án Smart & 5 Mẫu QĐ từ file JSON.');
+        smartCtrl.restoreStateBundle(parsed, false);
+        toast('Đã khôi phục trọn bộ dự án từ file JSON.');
         return;
       }
       if (!parsed || !Array.isArray(parsed.councils) || parsed.councils.length === 0) {
@@ -2621,10 +2735,9 @@ async function bootstrap() {
       }
       state = parsed;
       if (!state.rules) state.rules = { ...DEFAULT_RULES };
-      currentStep = 1;
-      activeSessionTabId = null;
-      render();
-      toast('Đã khôi phục dự án từ file JSON.');
+      saveLocalOnly();
+      smartCtrl.loadDemoIntoSmart(parsed);
+      toast('Đã chuyển đổi & khôi phục dự án cũ vào giao diện Lọc thông minh.');
     } catch (err) {
       toast(err.message || 'Không đọc được file JSON.', 'err');
     } finally {
@@ -2633,88 +2746,40 @@ async function bootstrap() {
   };
 
   document.getElementById('btn-reset-all').onclick = () => {
-    if (appMode === 'smart') {
-      smartCtrl.resetCurrentExamOnly();
-      toast('Đã làm mới kỳ thi hiện tại (vẫn giữ nguyên DS giáo viên gốc & lịch sử).');
-      return;
-    }
-    state = createInitialEmptyState();
-    currentStep = 1;
-    activeSessionTabId = null;
-    swapSelection = null;
-    render();
-    toast('Đã làm mới toàn bộ dữ liệu trống.');
-  };
-
-  document.getElementById('btn-add-council').onclick = () => {
-    const newC = createEmptyCouncil(`Hội đồng ${state.councils.length + 1}`);
-    state.councils.push(newC);
-    state.activeCouncilId = newC.id;
-    activeSessionTabId = null;
-    render();
-  };
-
-  document.getElementById('btn-dup-council').onclick = () => {
-    const cur = getActiveCouncil();
-    const copy = JSON.parse(JSON.stringify(cur));
-    copy.id = nextId('hd');
-    copy.name = `${cur.name} (Bản sao)`;
-    copy.schedule = null;
-    state.councils.push(copy);
-    state.activeCouncilId = copy.id;
-    activeSessionTabId = null;
-    render();
-  };
-
-  document.getElementById('btn-del-council').onclick = () => {
-    if (state.councils.length <= 1) {
-      toast('Phải giữ lại ít nhất 1 Hội đồng thi.', 'warn');
-      return;
-    }
-    state.councils = state.councils.filter((c) => c.id !== state.activeCouncilId);
-    state.activeCouncilId = state.councils[0].id;
-    activeSessionTabId = null;
-    render();
+    smartCtrl.resetCurrentExamOnly();
+    toast('Đã làm mới kỳ thi hiện tại (vẫn giữ nguyên DS giáo viên gốc & lịch sử).');
   };
 
   document.getElementById('modal-backdrop').onclick = (e) => {
     if (e.target.id === 'modal-backdrop') closeModal();
   };
 
-  window.addEventListener('beforeunload', flushSaveState);
+  // Chỉ flush lên server nếu chính tab này có chỉnh sửa chưa lưu (tránh tab xem làm mất dữ liệu máy khác)
+  window.addEventListener('beforeunload', () => {
+    if (dbClient.isDirty()) flushSaveState();
+  });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') flushSaveState();
+    if (document.visibilityState === 'hidden' && dbClient.isDirty()) flushSaveState();
   });
 
-  // Connect to Database (SQLite/MySQL) & auto-migrate localStorage if DB is fresh
+  // Connect to Database with optimistic concurrency & live multi-device sync
   const dbInit = await dbClient.init({
     getLocalBundle: getCurrentFullBundle,
-    applyLoadedBundle: (bundle) => {
-      if (bundle.classicState && Array.isArray(bundle.classicState.councils) && bundle.classicState.councils.length > 0) {
-        state = bundle.classicState;
-        if (!state.rules) state.rules = { ...DEFAULT_RULES };
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-        } catch {
-          // ignore
-        }
-      }
-      smartCtrl.restoreStateBundle(
-        {
-          masterDb: bundle.masterDb,
-          smartMeta: bundle.smartMeta,
-          smartExam: bundle.smartExam,
-        },
-        true
-      );
+    applyLoadedBundle,
+    onStatus: renderSyncPill,
+    onRemoteUpdate: (bundle) => {
+      applyLoadedBundle(bundle);
+      toast('🔄 Đã tự động cập nhật dữ liệu mới nhất từ thiết bị khác!', 'info');
     },
-    onStatus: renderDbBadge,
+    onConflict: (info) => {
+      openSyncConflictModal(info, applyLoadedBundle);
+    },
   });
-  renderDbBadge(dbClient.getStatus());
+  renderSyncPill(dbClient.getStatus());
 
-  switchAppMode('smart');
+  smartCtrl.render();
   if (dbInit.migrated) {
-    toast('Đã tự động chuyển toàn bộ dữ liệu trình duyệt sang Cơ sở dữ liệu (SQLite/MySQL)!', 'ok');
+    toast('Đã tự động đồng bộ dữ liệu trình duyệt lên hệ thống!', 'ok');
   }
 }
 

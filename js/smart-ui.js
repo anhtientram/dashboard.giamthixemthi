@@ -56,10 +56,10 @@ import { formatFullName, normalizeViName, stripAccentsUpper } from './subjects.j
 const SMART_STEPS = [
   { id: 1, num: '1', label: 'DS Giáo viên gốc' },
   { id: 2, num: '2', label: 'Hội đồng & Tiêu đề' },
-  { id: 3, num: '3', label: 'Lịch thi OCR & Xác nhận' },
+  { id: 3, num: '3', label: 'Lịch thi & Phòng thi' },
   { id: 4, num: '4', label: 'Ma trận & Lọc 3 nhóm' },
   { id: 5, num: '5', label: 'Phân công & Chốt' },
-  { id: 6, num: '6', label: 'Dashboard & Báo cáo' },
+  { id: 6, num: '6', label: 'Xuất 5 File QĐ & Báo cáo' },
   { id: 7, num: '7', label: 'Lịch sử & Phân quyền' },
 ];
 
@@ -85,18 +85,13 @@ export function createSmartController(bridge) {
   let ocrStatusText = '';
   let ocrProgressPct = 0;
   let selectedReportId = 'full_exam';
+  let step6SubTab = 'official5'; // 'official5' | 'dashboard' | 'reports8'
+  let officialDocType = 'f1a';
+  let officialSessionFilter = 'ALL';
+  let swapPending = null; // { sid, rm, sidx, isres, label }
   let logFilter = '';
   let teacherLookupQuery = '';
   let _searchDebounce = null;
-  let remoteWasmerUrl = '';
-  let remoteWasmerToken = '';
-  try {
-    const savedSyncCfg = JSON.parse(localStorage.getItem('xep_giam_thi_wasmer_sync_cfg') || '{}');
-    remoteWasmerUrl = savedSyncCfg.url || '';
-    remoteWasmerToken = savedSyncCfg.token || '';
-  } catch {
-    // ignore
-  }
 
   const esc = bridge.esc;
   const toast = bridge.toast;
@@ -104,19 +99,19 @@ export function createSmartController(bridge) {
   const closeModal = bridge.closeModal;
   const downloadBlob = bridge.downloadBlob;
 
-  function persistAll(skipRemote = false) {
+  function persistAll(skipRemote = false, opts = {}) {
     saveMasterDb(masterDb);
     saveSmartMeta(smartMeta);
     saveSmartExam(smartExam);
-    bridge.onMasterTeachersUpdated(masterDb.teachers);
+    bridge.onMasterTeachersUpdated(masterDb.teachers, skipRemote);
     if (!skipRemote && bridge.onSmartStateMutated) {
-      bridge.onSmartStateMutated();
+      bridge.onSmartStateMutated(opts);
     }
   }
 
-  function logAndSave(action, detail = '') {
+  function logAndSave(action, detail = '', opts = {}) {
     appendActivityLog(smartMeta, action, detail);
-    persistAll();
+    persistAll(false, opts);
   }
 
   function requirePerm(action, deniedMsg = 'Bạn không có quyền thực hiện thao tác này.') {
@@ -149,7 +144,6 @@ export function createSmartController(bridge) {
   function render() {
     const root = document.getElementById('smart-root');
     if (!root) return;
-    persistAll();
     bridge.renderRoleIndicator();
 
     const prog = getProgressStatus();
@@ -829,6 +823,7 @@ export function createSmartController(bridge) {
   function markShiftsUnconfirmed() {
     smartExam.shiftsConfirmed = false;
     smartExam.shifts.forEach((s) => (s.confirmed = false));
+    persistAll();
   }
 
   function renderStep3(main) {
@@ -971,7 +966,11 @@ export function createSmartController(bridge) {
         </div>
 
         <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
-          <span style="font-size:12.5px;color:#475569">Phòng loại trừ mặc định đang cấu hình: <code>${esc(bridge.getAppMeta().excludedRoomNumbers ?? '13')}</code></span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <label for="s3-excluded-rooms" style="font-size:12.5px;font-weight:600;color:#475569">Phòng không sử dụng (bỏ qua):</label>
+            <input type="text" id="s3-excluded-rooms" value="${esc(bridge.getAppMeta().excludedRoomNumbers ?? '13')}" placeholder="VD: 13 hoặc 13, 25" style="width:130px" ${canEdit ? '' : 'disabled'} />
+            <button class="btn btn-xs btn-outline" id="s3-apply-excluded" ${!canEdit || shifts.length === 0 ? 'disabled' : ''}>Áp dụng lại DS phòng</button>
+          </div>
           <button class="btn btn-success" id="s3-confirm-shifts" ${!canEdit || shifts.length === 0 ? 'disabled' : ''}>
             ✅ Xác nhận Lịch thi chính thức (${shifts.length} ca)
           </button>
@@ -1140,6 +1139,32 @@ export function createSmartController(bridge) {
       };
     });
 
+    const exInp = document.getElementById('s3-excluded-rooms');
+    if (exInp) {
+      exInp.onchange = () => {
+        if (!requirePerm('edit_schedule')) return;
+        bridge.getAppMeta().excludedRoomNumbers = exInp.value.trim();
+        persistAll();
+      };
+    }
+
+    const exApplyBtn = document.getElementById('s3-apply-excluded');
+    if (exApplyBtn) {
+      exApplyBtn.onclick = () => {
+        if (!requirePerm('edit_schedule')) return;
+        const spec = (exInp?.value || '').trim();
+        bridge.getAppMeta().excludedRoomNumbers = spec;
+        smartExam.shifts.forEach((s) => {
+          const cnt = Math.max(1, Number(s.roomCount || s.roomList?.length || 1));
+          s.roomList = expandRoomListFromCount(cnt, spec);
+          s.roomCount = s.roomList.length;
+        });
+        markShiftsUnconfirmed();
+        render();
+        toast(`Đã cập nhật bỏ qua phòng "${spec || '(không)'}" cho ${smartExam.shifts.length} ca thi.`);
+      };
+    }
+
     document.getElementById('s3-confirm-shifts').onclick = () => {
       if (!requirePerm('edit_schedule')) return;
       if (smartExam.shifts.length === 0) return;
@@ -1281,7 +1306,7 @@ export function createSmartController(bridge) {
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Bước 4: Quản lý Mẫu Ma trận 18 Ca &amp; Lọc Giám thị Thông minh</h2>
+            <h2 class="card-title">Bước 4: Quản lý GT coi thi &amp; Lọc thông minh</h2>
             <p class="card-desc">Đối chiếu danh sách GV gốc với Ma trận ca gác thi. Lọc theo 3 nhóm ưu tiên: <strong>Nhóm 1 (VP+NV) → Nhóm 2 (Biên chế) → Nhóm 3 (Thỉnh giảng có 3–5 tiết)</strong>.</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -1307,7 +1332,7 @@ export function createSmartController(bridge) {
         </div>
 
         <div class="dropzone" id="s4-dropzone" style="margin-top:10px">
-          <div class="dropzone-title">📥 Upload file <code>Phan_Cong_Ca_Gac_Thi_HK1.xlsx</code> (Sheet <code>Ma trận GV x 18 Ca</code>) hoặc CSV</div>
+          <div class="dropzone-title">📥 Upload file <code>Phan_Cong_GV_Thinhgiang.xlsx</code> hoặc CSV</div>
           <div class="dropzone-sub">
             ${
               smartExam.matrixData
@@ -1494,6 +1519,7 @@ export function createSmartController(bridge) {
         const rIdx = sel.dataset.ridx;
         if (sel.value) smartExam.manualMatchOverrides[rIdx] = sel.value;
         else delete smartExam.manualMatchOverrides[rIdx];
+        persistAll();
         render();
       };
     });
@@ -1577,6 +1603,7 @@ export function createSmartController(bridge) {
         if (!smartExam.leaveMatchOverrides) smartExam.leaveMatchOverrides = {};
         if (sel.value) smartExam.leaveMatchOverrides[sel.dataset.ridx] = sel.value;
         else delete smartExam.leaveMatchOverrides[sel.dataset.ridx];
+        persistAll();
         render();
       };
     });
@@ -1978,7 +2005,7 @@ export function createSmartController(bridge) {
             <button class="btn btn-sm btn-outline" id="s5-save-draft" ${canEdit && smartExam.assignment ? '' : 'disabled'}>💾 Lưu nháp</button>
             <button class="btn btn-sm btn-outline" id="s5-save-plan" ${canEdit && smartExam.assignment ? '' : 'disabled'}>📑 Lưu thành Phương án</button>
             <button class="btn btn-sm btn-success" id="s5-finalize" ${canFinalize && smartExam.assignment ? '' : 'disabled'}>🔒 Chốt phân công chính thức</button>
-            <button class="btn btn-sm btn-outline" id="s5-sync-classic" ${smartExam.assignment ? '' : 'disabled'}>🔄 Đồng bộ sang 5 Mẫu QĐ (1A/1B/2/3/4)</button>
+            <button class="btn btn-sm btn-outline" id="s5-go-export" ${smartExam.assignment ? '' : 'disabled'}>📄 Xuất 5 File QĐ (Bước 6) →</button>
           </div>
         </div>
 
@@ -2090,16 +2117,56 @@ export function createSmartController(bridge) {
       toast('Đã CHỐT & KHOÁ phân công chính thức và lưu vào Hồ sơ Lịch sử kỳ thi!');
     };
 
-    document.getElementById('s5-sync-classic').onclick = () => {
-      bridge.syncSmartToClassicCouncil(smartExam, masterDb);
-      logAndSave('Đồng bộ sang 5 Mẫu QĐ (1A/1B/2/3/4)', smartExam.examInfo.examName);
+    document.getElementById('s5-go-export').onclick = () => {
+      step6SubTab = 'official5';
+      smartStep = 6;
+      render();
     };
 
     // Shift assignment row event bindings
     main.querySelectorAll('.s5-shift-tab').forEach((b) => {
       b.onclick = () => {
         activeAssignShiftId = b.dataset.sid;
+        swapPending = null;
         render();
+      };
+    });
+
+    main.querySelectorAll('.s5-swap-btn').forEach((btn) => {
+      btn.onclick = () => {
+        if (!requirePerm('edit_assignment')) return;
+        const { sid, rm, sidx, isres, label } = btn.dataset;
+        const cur = { sid, rm, sidx: Number(sidx), isres: isres === '1', label };
+        if (!swapPending || swapPending.sid !== sid) {
+          swapPending = cur;
+          render();
+          toast(`Đã chọn "${label}". Bấm nút ⇄ Đổi chéo ở vị trí thứ 2 trong cùng ca để hoán đổi.`, 'info');
+          return;
+        }
+        if (swapPending.rm === cur.rm && swapPending.sidx === cur.sidx && swapPending.isres === cur.isres) {
+          swapPending = null;
+          render();
+          return;
+        }
+        const sa = smartExam.assignment?.shifts?.[sid];
+        if (!sa) return;
+        const readSlot = (slot) => (slot.isres ? sa.reserves?.[slot.sidx] || null : sa.rooms?.[slot.rm]?.[slot.sidx] || null);
+        const writeSlot = (slot, val) => {
+          if (slot.isres) sa.reserves[slot.sidx] = val;
+          else {
+            if (!sa.rooms[slot.rm]) sa.rooms[slot.rm] = [];
+            sa.rooms[slot.rm][slot.sidx] = val;
+          }
+        };
+        const aId = readSlot(swapPending);
+        const bId = readSlot(cur);
+        writeSlot(swapPending, bId);
+        writeSlot(cur, aId);
+        const prevLabel = swapPending.label;
+        swapPending = null;
+        recordAdjustment(sid, `Đổi chéo vị trí: ${prevLabel} ⇄ ${cur.label}`);
+        render();
+        toast(`Đã đổi chéo ${prevLabel} ⇄ ${cur.label}!`);
       };
     });
 
@@ -2306,7 +2373,8 @@ export function createSmartController(bridge) {
                     <td class="c"><span class="badge ${row.isRes ? 'badge-warn' : 'badge-green'}">${esc(row.placeLabel)}</span></td>
                     <td><input type="text" class="s5-note-inp" data-sid="${sess.id}" data-nkey="${esc(row.nkey)}" value="${esc(noteVal)}" placeholder="Ghi chú lý do..." ${canEdit ? '' : 'disabled'} /></td>
                     <td class="c">
-                      <div style="display:flex;gap:4px;justify-content:center">
+                      <div style="display:flex;gap:4px;justify-content:center;flex-wrap:wrap">
+                        <button class="btn btn-xs ${swapPending && swapPending.sid === sess.id && swapPending.rm === row.rmName && swapPending.sidx === row.sIdx && swapPending.isres === row.isRes ? 'btn-primary' : 'btn-outline'} s5-swap-btn" data-sid="${sess.id}" data-rm="${esc(row.rmName)}" data-sidx="${row.sIdx}" data-isres="${row.isRes ? '1' : '0'}" data-label="${esc(row.placeLabel)}" title="Chọn 2 vị trí để đổi chéo nhanh" ${canEdit ? '' : 'disabled'}>⇄</button>
                         <button class="btn btn-xs btn-outline s5-change-btn" data-sid="${sess.id}" data-rm="${esc(row.rmName)}" data-sidx="${row.sIdx}" data-isres="${row.isRes ? '1' : '0'}" ${canEdit ? '' : 'disabled'}>Đổi GV</button>
                         ${t ? `<button class="btn btn-xs btn-outline s5-move-btn" data-sid="${sess.id}" data-rm="${esc(row.rmName)}" data-sidx="${row.sIdx}" data-isres="${row.isRes ? '1' : '0'}" data-tid="${t.id}" ${canEdit ? '' : 'disabled'}>Chuyển</button>` : ''}
                         ${t ? `<button class="btn btn-xs btn-ghost-danger s5-remove-btn" data-sid="${sess.id}" data-rm="${esc(row.rmName)}" data-sidx="${row.sIdx}" data-isres="${row.isRes ? '1' : '0'}" data-tid="${t.id}" ${canEdit ? '' : 'disabled'}>Xoá</button>` : ''}
@@ -2570,7 +2638,7 @@ export function createSmartController(bridge) {
   }
 
   // ==========================================================================
-  // S6: DASHBOARD THỐNG KÊ & XUẤT 8 BÁO CÁO (EXCEL + IN/PDF)
+  // S6: XUẤT 5 FILE QUYẾT ĐỊNH (1A/1B/2/3/4), DASHBOARD & 8 BÁO CÁO MỞ RỘNG
   // ==========================================================================
   function renderStep6(main) {
     const audit = auditSmartAssignment(smartExam.shifts, smartExam.assignment, smartExam.filterResult, masterDb.teachers, smartExam.filterConfig);
@@ -2578,21 +2646,138 @@ export function createSmartController(bridge) {
     const catMax = Math.max(1, audit.categoryShiftCounts.VP_NV, audit.categoryShiftCounts.BC, audit.categoryShiftCounts.TG);
     const topWorkload = audit.workloadList.slice(0, 15);
     const maxTeacherShifts = Math.max(1, ...topWorkload.map((w) => w.totalShifts));
-    const previewHtml = renderSmartReportPrintHtml(selectedReportId, smartExam, masterDb.teachers);
+
+    const officialBuilt = bridge.buildOfficialCouncil ? bridge.buildOfficialCouncil(smartExam, masterDb) : null;
+    const officialCouncil = officialBuilt?.council || null;
+    const officialSchedule = officialBuilt?.schedule || null;
+    const officialAppMeta = bridge.getAppMeta();
+    const officialExp = bridge.officialExport;
+
+    if (
+      officialCouncil &&
+      officialSessionFilter !== 'ALL' &&
+      !(officialCouncil.sessions || []).some((s) => s.id === officialSessionFilter)
+    ) {
+      officialSessionFilter = officialCouncil.sessions?.[0]?.id || 'ALL';
+    }
+
+    const officialNames = officialCouncil && officialExp ? officialExp.getExportFilenames(officialCouncil) : {};
+    const officialDocs = [
+      {
+        id: 'f1a',
+        title: '1A. DS Giám thị coi thi (Phòng GT1 - GT2)',
+        sub: 'Phân công từng phòng mỗi buổi + Sheet Tổng hợp theo GV (A4 Ngang)',
+        file: officialNames.f1a,
+      },
+      {
+        id: 'f1b',
+        title: '1B. DS Giám thị đính kèm Quyết định (x / VP)',
+        sub: 'Chỉ xuất danh sách GV tham gia coi thi / trực VP / GS, COUNTIF tự động (A4 Ngang)',
+        file: officialNames.f1b,
+      },
+      {
+        id: 'f2',
+        title: '2. Biên bản Giao nhận Đề thi (GT1 ký nhận)',
+        sub: 'Tên phòng thi, số đề thi, tên GT1 và ô ký nhận — Năm học tách hàng chuẩn (A4 Dọc)',
+        file: officialNames.f2,
+      },
+      {
+        id: 'f3',
+        title: '3. Biên bản Thu bài thi tại phòng Hội đồng',
+        sub: 'Header 3 tầng: Số thí sinh / Số bài thi / Số tờ / Chữ ký GT1 & GT2 (A4 Ngang)',
+        file: officialNames.f3,
+      },
+      {
+        id: 'f4',
+        title: '4. Bảng Điểm danh Thí sinh các phòng thi',
+        sub: 'Cột Ghi tên + Lớp rộng, Vắng, Dự thi và Chữ ký GT1 & GT2 (A4 Ngang)',
+        file: officialNames.f4,
+      },
+    ];
+
+    const officialPreviewHtml =
+      step6SubTab === 'official5' && officialCouncil && officialSchedule && officialExp
+        ? officialExp.renderPreviewHtml(officialDocType, officialSessionFilter, officialCouncil, officialSchedule, officialAppMeta)
+        : '';
+
+    const smartReportPreviewHtml =
+      step6SubTab === 'reports8' ? renderSmartReportPrintHtml(selectedReportId, smartExam, masterDb.teachers) : '';
 
     const lookupQ = normalizeViName(teacherLookupQuery);
     const lookupMatches = lookupQ
       ? audit.workloadList.filter((w) => normalizeViName(`${w.teacher.code} ${formatFullName(w.teacher.ho, w.teacher.ten)}`).includes(lookupQ)).slice(0, 8)
       : [];
 
-    main.innerHTML = `
+    const official5Html = !officialCouncil || !officialSchedule
+      ? `<div class="card" style="text-align:center;padding:36px;color:#475569">
+          <div style="font-size:15px;font-weight:700;color:#0f172a;margin-bottom:6px">Chưa có bảng phân công giám thị để xuất 5 File Quyết định</div>
+          <p style="margin:0 0 14px;font-size:13px">Hãy quay lại <strong>Bước 5</strong> và bấm <strong>⚡ Đề xuất tự động</strong> trước khi xuất bộ 5 file chuẩn (1A / 1B / 2 / 3 / 4).</p>
+          <button class="btn btn-primary" id="s6-go-step5">← Đi tới Bước 5: Phân công Giám thị</button>
+        </div>`
+      : `
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Bộ 5 File Excel Chuẩn Quyết Định (1A / 1B / 2 / 3 / 4) &amp; In A4 / PDF</h2>
+              <p class="card-desc">Đồng bộ tự động từ bảng phân công thông minh (<strong>${officialCouncil.teachers.length} GV tham gia</strong> · <strong>${officialCouncil.sessions.length} ca thi</strong>). Chọn biểu mẫu để xem trước, tải Excel hoặc in trực tiếp.</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <label style="font-size:12.5px;display:flex;align-items:center;gap:6px;color:#334155;font-weight:600">
+                Đề dự phòng/phòng (File 2):
+                <input type="number" id="s6-extra-papers" value="${Number(officialAppMeta.extraPapersPerRoom) || 0}" min="0" max="5" style="width:64px" />
+              </label>
+              <button class="btn btn-success" id="s6-dl-official-zip">📦 Tải trọn bộ 5 file (.zip)</button>
+              <button class="btn btn-primary" id="s6-print-official">🖨️ In / Lưu PDF mẫu đang xem</button>
+            </div>
+          </div>
+
+          <div class="export-grid">
+            ${officialDocs
+              .map(
+                (d) => `
+              <div class="export-card ${officialDocType === d.id ? 'active' : ''}">
+                <div>
+                  <div class="export-card-title">${d.title}</div>
+                  <div class="export-card-sub">${d.sub}</div>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button class="btn btn-xs ${officialDocType === d.id ? 'btn-primary' : 'btn-outline'} s6-off-prev-btn" data-doc="${d.id}">👁️ Xem trước</button>
+                  <button class="btn btn-xs btn-success s6-off-dl-btn" data-doc="${d.id}">⬇ Tải Excel</button>
+                </div>
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+
+          ${
+            officialDocType !== 'f1b'
+              ? `<div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap">
+                  <strong style="font-size:13px">Buổi thi hiển thị khi xem trước / in:</strong>
+                  <select id="s6-off-sess-filter" style="max-width:360px">
+                    <option value="ALL" ${officialSessionFilter === 'ALL' ? 'selected' : ''}>Tất cả các buổi (${officialCouncil.sessions.length} buổi)</option>
+                    ${officialCouncil.sessions
+                      .map(
+                        (s) =>
+                          `<option value="${s.id}" ${officialSessionFilter === s.id ? 'selected' : ''}>${esc(s.code)}: ${esc(s.subject)} (${esc(s.date)})</option>`
+                      )
+                      .join('')}
+                  </select>
+                </div>`
+              : ''
+          }
+
+          <div class="preview-viewport">${officialPreviewHtml}</div>
+        </div>
+      `;
+
+    const dashboardHtml = `
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Bước 6: Dashboard Thống kê &amp; Kiểm soát Phân công</h2>
+            <h2 class="card-title">Dashboard Thống kê &amp; Kiểm soát Phân công</h2>
             <p class="card-desc">Tổng quan nhân sự, số ca, biểu đồ phân bổ &amp; tra cứu nhanh lịch trực từng giáo viên.</p>
           </div>
-          <button class="btn btn-sm btn-outline" id="s6-sync-classic" ${smartExam.assignment ? '' : 'disabled'}>🔄 Đồng bộ sang 5 Mẫu QĐ (1A/1B/2/3/4)</button>
         </div>
 
         <div class="kpi-grid">
@@ -2610,12 +2795,12 @@ export function createSmartController(bridge) {
           <div class="kpi-card ${k.unassignedTeachersCount > 0 ? 'warn' : ''}"><div class="kpi-label">GV chưa phân công</div><div class="kpi-val">${k.unassignedTeachersCount}</div></div>
         </div>
 
-        <div class="grid-2" style="margin-top:12px">
+        <div class="grid-2" style="margin-top:14px">
           <div class="chart-card">
             <h4 style="margin:0 0 10px">📊 Biểu đồ lượt trực theo Phân loại GV</h4>
             ${[
               ['Nhóm 1: VP + Nhân viên', audit.categoryShiftCounts.VP_NV || 0, '#d97706'],
-              ['Nhóm 2: Biên chế', audit.categoryShiftCounts.BC || 0, '#15803d'],
+              ['Nhóm 2: Biên chế', audit.categoryShiftCounts.BC || 0, '#059669'],
               ['Nhóm 3: Thỉnh giảng', audit.categoryShiftCounts.TG || 0, '#1d4ed8'],
             ]
               .map(
@@ -2648,9 +2833,9 @@ export function createSmartController(bridge) {
           </div>
         </div>
 
-        <div style="margin-top:14px">
+        <div style="margin-top:16px">
           <label style="font-weight:700;font-size:13px;display:block;margin-bottom:6px">🔎 Tra cứu nhanh lịch trực của từng Giáo viên:</label>
-          <input type="text" id="s6-lookup" value="${esc(teacherLookupQuery)}" placeholder="Gõ tên hoặc mã GV để xem lịch trực toàn kỳ..." style="max-width:380px" />
+          <input type="text" id="s6-lookup" value="${esc(teacherLookupQuery)}" placeholder="Gõ tên hoặc mã GV để xem lịch trực toàn kỳ..." style="max-width:400px" />
           <div id="s6-lookup-res" style="margin-top:8px">
             ${
               lookupMatches.length > 0
@@ -2669,11 +2854,13 @@ export function createSmartController(bridge) {
           </div>
         </div>
       </div>
+    `;
 
+    const reports8Html = `
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Xuất 8 Biểu mẫu &amp; Báo cáo Hành chính (Excel .xlsx / PDF / In A4)</h2>
+            <h2 class="card-title">8 Biểu mẫu &amp; Báo cáo Phân tích Hành chính (Excel .xlsx / PDF / In A4)</h2>
             <p class="card-desc">Đầy đủ tiêu đề Hội đồng, năm học, người lập bảng, người duyệt &amp; chân trang đã thiết lập ở Bước 2.</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -2699,8 +2886,18 @@ export function createSmartController(bridge) {
           ).join('')}
         </div>
 
-        <div class="preview-viewport">${previewHtml}</div>
+        <div class="preview-viewport">${smartReportPreviewHtml}</div>
       </div>
+    `;
+
+    main.innerHTML = `
+      <div class="subtab-bar">
+        <button class="subtab-btn ${step6SubTab === 'official5' ? 'active' : ''}" data-s6tab="official5">📄 5 File Quyết định (1A / 1B / 2 / 3 / 4)</button>
+        <button class="subtab-btn ${step6SubTab === 'dashboard' ? 'active' : ''}" data-s6tab="dashboard">📊 Dashboard &amp; Tra cứu GV</button>
+        <button class="subtab-btn ${step6SubTab === 'reports8' ? 'active' : ''}" data-s6tab="reports8">📑 8 Báo cáo phân tích mở rộng</button>
+      </div>
+
+      ${step6SubTab === 'official5' ? official5Html : step6SubTab === 'dashboard' ? dashboardHtml : reports8Html}
 
       <div class="step-footer">
         <button class="btn btn-outline" id="s6-prev">← Bước 5: Phân công &amp; Chốt</button>
@@ -2708,59 +2905,138 @@ export function createSmartController(bridge) {
       </div>
     `;
 
-    document.getElementById('s6-sync-classic').onclick = () => {
-      bridge.syncSmartToClassicCouncil(smartExam, masterDb);
-      logAndSave('Đồng bộ sang 5 Mẫu QĐ', smartExam.examInfo.examName);
-    };
-
-    document.getElementById('s6-lookup').oninput = (e) => {
-      teacherLookupQuery = e.target.value;
-      const qn = normalizeViName(teacherLookupQuery);
-      const matches = qn ? audit.workloadList.filter((w) => normalizeViName(`${w.teacher.code} ${formatFullName(w.teacher.ho, w.teacher.ten)}`).includes(qn)).slice(0, 8) : [];
-      document.getElementById('s6-lookup-res').innerHTML =
-        matches.length > 0
-          ? matches
-              .map(
-                (w) => `<div class="alert-box info" style="margin-bottom:6px">
-                  <strong>${esc(w.teacher.code)} · ${esc(formatFullName(w.teacher.ho, w.teacher.ten))}</strong> (${esc(w.teacher.subject)} · ${esc(w.teacher.category)}): <strong>${w.totalShifts} ca</strong> —
-                  ${w.details.map((d) => `${esc(d.shiftLabel)} → <strong>${esc(d.roomName)}</strong>`).join(' | ') || 'Chưa được phân công'}
-                </div>`
-              )
-              .join('')
-          : teacherLookupQuery
-          ? '<div style="font-size:12.5px;color:#64748b">Không tìm thấy giáo viên khớp.</div>'
-          : '';
-    };
-
-    main.querySelectorAll('.s6-prev-btn').forEach((b) => {
+    main.querySelectorAll('.subtab-btn').forEach((b) => {
       b.onclick = () => {
-        selectedReportId = b.dataset.rid;
+        step6SubTab = b.dataset.s6tab;
         render();
       };
     });
-    main.querySelectorAll('.s6-dl-btn').forEach((b) => {
-      b.onclick = async () => {
-        const rid = b.dataset.rid;
-        const bytes = await buildSingleSmartReportXlsx(rid, smartExam, masterDb.teachers);
-        downloadBlob(bytes, `BaoCao_${rid}.xlsx`);
-        logAndSave('Xuất báo cáo Excel', rid);
-        toast(`Đã xuất file Excel: BaoCao_${rid}.xlsx`);
+
+    const goStep5Btn = document.getElementById('s6-go-step5');
+    if (goStep5Btn) {
+      goStep5Btn.onclick = () => {
+        smartStep = 5;
+        render();
       };
-    });
+    }
 
-    document.getElementById('s6-dl-zip').onclick = async () => {
-      const zipBytes = await buildSmartReportsZip(smartExam, masterDb.teachers);
-      downloadBlob(zipBytes, 'Tron_Bo_8_Bao_Cao_Smart.zip', 'application/zip');
-      logAndSave('Xuất trọn bộ 8 báo cáo .zip', smartExam.examInfo.examName);
-      toast('Đã tải trọn bộ 8 báo cáo Excel (.zip)!');
-    };
+    if (step6SubTab === 'official5' && officialCouncil && officialSchedule && officialExp) {
+      const extraInp = document.getElementById('s6-extra-papers');
+      if (extraInp) {
+        extraInp.onchange = (e) => {
+          officialAppMeta.extraPapersPerRoom = Math.max(0, parseInt(e.target.value, 10) || 0);
+          persistAll();
+          render();
+        };
+      }
 
-    document.getElementById('s6-print').onclick = () => {
-      const def = SMART_REPORT_DEFS.find((d) => d.id === selectedReportId) || SMART_REPORT_DEFS[0];
-      document.getElementById('dynamic-print-page').textContent = `@page { size: A4 ${def.orient}; margin: 9mm; }`;
-      document.getElementById('print-root').innerHTML = previewHtml;
-      window.print();
-    };
+      main.querySelectorAll('.s6-off-prev-btn').forEach((btn) => {
+        btn.onclick = () => {
+          officialDocType = btn.dataset.doc;
+          render();
+        };
+      });
+
+      const sessSel = document.getElementById('s6-off-sess-filter');
+      if (sessSel) {
+        sessSel.onchange = () => {
+          officialSessionFilter = sessSel.value;
+          render();
+        };
+      }
+
+      main.querySelectorAll('.s6-off-dl-btn').forEach((btn) => {
+        btn.onclick = async () => {
+          const docId = btn.dataset.doc;
+          try {
+            if (docId === 'f1a') {
+              downloadBlob(await officialExp.buildFile1A_AssignmentXlsx(officialCouncil, officialSchedule, officialAppMeta), officialNames.f1a);
+            } else if (docId === 'f1b') {
+              downloadBlob(await officialExp.buildFile1B_DecisionRosterXlsx(officialCouncil, officialAppMeta, officialSchedule), officialNames.f1b);
+            } else if (docId === 'f2') {
+              downloadBlob(await officialExp.buildFile2_ExamPaperReceiptXlsx(officialCouncil, officialSchedule, officialAppMeta), officialNames.f2);
+            } else if (docId === 'f3') {
+              downloadBlob(await officialExp.buildFile3_PaperCollectionXlsx(officialCouncil, officialSchedule, officialAppMeta), officialNames.f3);
+            } else if (docId === 'f4') {
+              downloadBlob(await officialExp.buildFile4_AttendanceXlsx(officialCouncil, officialSchedule, officialAppMeta), officialNames.f4);
+            }
+            toast('Đã xuất file Excel chuẩn QĐ thành công!');
+          } catch (err) {
+            console.error(err);
+            toast(err.message || 'Lỗi khi xuất Excel.', 'err');
+          }
+        };
+      });
+
+      document.getElementById('s6-dl-official-zip').onclick = async () => {
+        try {
+          const zipBytes = await officialExp.buildAllFilesZip(officialCouncil, officialSchedule, officialAppMeta);
+          downloadBlob(zipBytes, officialNames.zip, 'application/zip');
+          toast('Đã tải trọn bộ 5 file Quyết định (.zip)!');
+        } catch (err) {
+          console.error(err);
+          toast(err.message || 'Lỗi khi nén bộ file.', 'err');
+        }
+      };
+
+      document.getElementById('s6-print-official').onclick = () => {
+        const orient = officialExp.getDocOrientation(officialDocType);
+        document.getElementById('dynamic-print-page').textContent = `@page { size: A4 ${orient}; margin: 9mm; }`;
+        document.getElementById('print-root').innerHTML = officialPreviewHtml;
+        window.print();
+      };
+    }
+
+    if (step6SubTab === 'dashboard') {
+      document.getElementById('s6-lookup').oninput = (e) => {
+        teacherLookupQuery = e.target.value;
+        const qn = normalizeViName(teacherLookupQuery);
+        const matches = qn ? audit.workloadList.filter((w) => normalizeViName(`${w.teacher.code} ${formatFullName(w.teacher.ho, w.teacher.ten)}`).includes(qn)).slice(0, 8) : [];
+        document.getElementById('s6-lookup-res').innerHTML =
+          matches.length > 0
+            ? matches
+                .map(
+                  (w) => `<div class="alert-box info" style="margin-bottom:6px">
+                    <strong>${esc(w.teacher.code)} · ${esc(formatFullName(w.teacher.ho, w.teacher.ten))}</strong> (${esc(w.teacher.subject)} · ${esc(w.teacher.category)}): <strong>${w.totalShifts} ca</strong> —
+                    ${w.details.map((d) => `${esc(d.shiftLabel)} → <strong>${esc(d.roomName)}</strong>`).join(' | ') || 'Chưa được phân công'}
+                  </div>`
+                )
+                .join('')
+            : teacherLookupQuery
+            ? '<div style="font-size:12.5px;color:#64748b">Không tìm thấy giáo viên khớp.</div>'
+            : '';
+      };
+    }
+
+    if (step6SubTab === 'reports8') {
+      main.querySelectorAll('.s6-prev-btn').forEach((b) => {
+        b.onclick = () => {
+          selectedReportId = b.dataset.rid;
+          render();
+        };
+      });
+      main.querySelectorAll('.s6-dl-btn').forEach((b) => {
+        b.onclick = async () => {
+          const rid = b.dataset.rid;
+          const bytes = await buildSingleSmartReportXlsx(rid, smartExam, masterDb.teachers);
+          downloadBlob(bytes, `BaoCao_${rid}.xlsx`);
+          toast(`Đã xuất file Excel: BaoCao_${rid}.xlsx`);
+        };
+      });
+
+      document.getElementById('s6-dl-zip').onclick = async () => {
+        const zipBytes = await buildSmartReportsZip(smartExam, masterDb.teachers);
+        downloadBlob(zipBytes, 'Tron_Bo_8_Bao_Cao_Smart.zip', 'application/zip');
+        toast('Đã tải trọn bộ 8 báo cáo Excel (.zip)!');
+      };
+
+      document.getElementById('s6-print').onclick = () => {
+        const def = SMART_REPORT_DEFS.find((d) => d.id === selectedReportId) || SMART_REPORT_DEFS[0];
+        document.getElementById('dynamic-print-page').textContent = `@page { size: A4 ${def.orient}; margin: 9mm; }`;
+        document.getElementById('print-root').innerHTML = smartReportPreviewHtml;
+        window.print();
+      };
+    }
 
     document.getElementById('s6-prev').onclick = () => {
       smartStep = 5;
@@ -2783,89 +3059,7 @@ export function createSmartController(bridge) {
       (l) => !logFilter.trim() || normalizeViName(`${l.action} ${l.detail} ${l.user}`).includes(normalizeViName(logFilter))
     );
 
-    const dbStatus = bridge.dbClient ? bridge.dbClient.getStatus() : { online: false };
-    const dbCounts = dbStatus.counts || {};
-    const tableDefs = [
-      ['teachers', 'Giáo viên gốc'],
-      ['exams', 'Kỳ thi'],
-      ['exam_shifts', 'Ca thi'],
-      ['shift_assignments', 'Phân công ca'],
-      ['council_templates', 'Mẫu Hội đồng'],
-      ['matrix_templates', 'Mẫu Ma trận'],
-      ['assignment_plans', 'Phương án'],
-      ['assignment_adjustments', 'Điều chỉnh'],
-      ['exam_history', 'Hồ sơ Lịch sử'],
-      ['activity_logs', 'Nhật ký'],
-      ['app_settings', 'Cấu hình'],
-      ['sync_metadata', 'Lịch sử đồng bộ'],
-    ];
-
     main.innerHTML = `
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">🗄️ Quản trị Cơ sở dữ liệu (12 Bảng chuẩn hoá — SQLite + MySQL Wasmer)</h2>
-            <p class="card-desc">
-              Chế độ hiện tại: <strong>${esc(dbStatus.badgeText || '💾 Trình duyệt')}</strong>
-              ${dbStatus.sqlitePath ? ` · File SQLite: <code>${esc(dbStatus.sqlitePath)}</code>` : ''}
-              ${dbStatus.lastSavedAt ? ` · Lưu DB gần nhất: ${esc(formatDateTimeVi(dbStatus.lastSavedAt))}` : ''}
-            </p>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button class="btn btn-sm btn-outline" id="s7-db-refresh" ${dbStatus.online ? '' : 'disabled'}>🔄 Làm mới DB</button>
-            <button class="btn btn-sm btn-success" id="s7-db-dl-sqlite" ${dbStatus.online ? '' : 'disabled'}>⬇ Tải file SQLite (.db)</button>
-            <button class="btn btn-sm btn-outline" id="s7-db-dump-mysql" ${dbStatus.online ? '' : 'disabled'}>⬇ Xuất SQL (MySQL)</button>
-            <button class="btn btn-sm btn-outline" id="s7-db-dump-sqlite" ${dbStatus.online ? '' : 'disabled'}>⬇ Xuất SQL (SQLite)</button>
-          </div>
-        </div>
-
-        ${
-          !dbStatus.online
-            ? `<div class="alert-box warn">⚠️ Ứng dụng đang mở ở chế độ web tĩnh (chỉ dùng <code>localStorage</code> trình duyệt). Để bật SQLite &amp; MySQL thật, hãy chạy <code>python3 server.py</code> (hoặc nhấp đúp <code>chay_ung_dung.command</code>) hay deploy lên <strong>Wasmer Edge</strong> kèm MySQL.</div>`
-            : `
-              <div class="kpi-grid">
-                ${tableDefs
-                  .map(
-                    ([tbl, lbl]) => `
-                  <div class="kpi-card">
-                    <div class="kpi-label">${esc(lbl)} (<code>${esc(tbl)}</code>)</div>
-                    <div class="kpi-val">${dbCounts[tbl] ?? 0}</div>
-                  </div>
-                `
-                  )
-                  .join('')}
-              </div>
-
-              <div class="grid-2" style="margin-top:12px">
-                <div class="chart-card">
-                  <h4 style="margin:0 0 8px">🔄 Đồng bộ Trực tiếp SQLite ↔ MySQL (khi chạy Dual Mode / Wasmer)</h4>
-                  <p style="font-size:12.5px;color:#475569;margin:0 0 10px">
-                    Trạng thái MySQL env: ${dbStatus.hasMysqlEnv ? '<span class="badge badge-green">Đã cấu hình DB_HOST/DB_NAME</span>' : '<span class="badge badge-gray">Chưa cấu hình DB_HOST trên máy này</span>'}
-                  </p>
-                  <div style="display:flex;gap:6px;flex-wrap:wrap">
-                    <button class="btn btn-xs btn-primary s7-direct-sync" data-dir="bidirectional" ${dbStatus.hasMysqlEnv ? '' : 'disabled'}>🔄 Đồng bộ 2 chiều</button>
-                    <button class="btn btn-xs btn-outline s7-direct-sync" data-dir="push_to_mysql" ${dbStatus.hasMysqlEnv ? '' : 'disabled'}>⬆️ SQLite → MySQL</button>
-                    <button class="btn btn-xs btn-outline s7-direct-sync" data-dir="pull_to_sqlite" ${dbStatus.hasMysqlEnv ? '' : 'disabled'}>⬇️ MySQL → SQLite</button>
-                  </div>
-                </div>
-
-                <div class="chart-card">
-                  <h4 style="margin:0 0 8px">☁️ Đồng bộ Máy trường (SQLite) ↔ Server Wasmer Edge (MySQL)</h4>
-                  <div class="form-grid" style="margin-bottom:8px">
-                    <div class="field"><label>URL Wasmer Edge (hoặc server khác)</label><input type="text" id="s7-wasmer-url" value="${esc(remoteWasmerUrl)}" placeholder="https://your-app.wasmer.app" /></div>
-                    <div class="field"><label>SYNC_TOKEN (bảo mật nếu có đặt)</label><input type="password" id="s7-wasmer-token" value="${esc(remoteWasmerToken)}" placeholder="Để trống nếu không đặt token" /></div>
-                  </div>
-                  <div style="display:flex;gap:6px;flex-wrap:wrap">
-                    <button class="btn btn-xs btn-primary s7-remote-sync" data-dir="bidirectional">🔄 Đồng bộ 2 chiều</button>
-                    <button class="btn btn-xs btn-outline s7-remote-sync" data-dir="push">⬆️ Đẩy SQLite → Wasmer</button>
-                    <button class="btn btn-xs btn-outline s7-remote-sync" data-dir="pull">⬇️ Kéo Wasmer → SQLite</button>
-                  </div>
-                </div>
-              </div>
-            `
-        }
-      </div>
-
       <div class="grid-2">
         <div class="card">
           <div class="card-header">
@@ -3088,83 +3282,6 @@ export function createSmartController(bridge) {
       smartStep = 6;
       render();
     };
-
-    if (bridge.dbClient && dbStatus.online) {
-      document.getElementById('s7-db-refresh').onclick = async () => {
-        try {
-          await bridge.dbClient.refreshStats();
-          render();
-          toast('Đã cập nhật số liệu mới nhất từ Database.');
-        } catch (err) {
-          toast(err.message || 'Lỗi tải thống kê DB.', 'err');
-        }
-      };
-
-      document.getElementById('s7-db-dl-sqlite').onclick = () => {
-        window.open(bridge.dbClient.getDownloadSqliteUrl(), '_blank');
-      };
-      document.getElementById('s7-db-dump-mysql').onclick = () => {
-        window.open(bridge.dbClient.getDumpSqlUrl('mysql'), '_blank');
-      };
-      document.getElementById('s7-db-dump-sqlite').onclick = () => {
-        window.open(bridge.dbClient.getDumpSqlUrl('sqlite'), '_blank');
-      };
-
-      main.querySelectorAll('.s7-direct-sync').forEach((btn) => {
-        btn.onclick = async () => {
-          try {
-            const res = await bridge.dbClient.syncDirect(btn.dataset.dir);
-            logAndSave('Đồng bộ SQLite ↔ MySQL', btn.dataset.dir);
-            render();
-            toast(`Đã đồng bộ xong (${btn.dataset.dir}): ${JSON.stringify(res.summary?.mysqlTotalRows ?? '')}`);
-          } catch (err) {
-            toast(err.message || 'Lỗi đồng bộ trực tiếp.', 'err');
-          }
-        };
-      });
-
-      const saveWasmerCfg = () => {
-        remoteWasmerUrl = document.getElementById('s7-wasmer-url').value.trim();
-        remoteWasmerToken = document.getElementById('s7-wasmer-token').value;
-        try {
-          localStorage.setItem('xep_giam_thi_wasmer_sync_cfg', JSON.stringify({ url: remoteWasmerUrl, token: remoteWasmerToken }));
-        } catch {
-          // ignore
-        }
-      };
-      document.getElementById('s7-wasmer-url').onchange = saveWasmerCfg;
-      document.getElementById('s7-wasmer-token').onchange = saveWasmerCfg;
-
-      main.querySelectorAll('.s7-remote-sync').forEach((btn) => {
-        btn.onclick = async () => {
-          saveWasmerCfg();
-          if (!remoteWasmerUrl) {
-            toast('Vui lòng nhập URL ứng dụng Wasmer Edge.', 'warn');
-            return;
-          }
-          try {
-            btn.disabled = true;
-            const res = await bridge.dbClient.syncRemoteWasmer({
-              remoteUrl: remoteWasmerUrl,
-              syncToken: remoteWasmerToken,
-              direction: btn.dataset.dir,
-            });
-            if (res.bundle && btn.dataset.dir !== 'push') {
-              if (res.bundle.masterDb && Array.isArray(res.bundle.masterDb.teachers)) masterDb = res.bundle.masterDb;
-              if (res.bundle.smartMeta) smartMeta = res.bundle.smartMeta;
-              if (res.bundle.smartExam) smartExam = res.bundle.smartExam;
-              persistAll(true);
-            }
-            logAndSave('Đồng bộ Wasmer Edge', `${btn.dataset.dir} → ${remoteWasmerUrl}`);
-            render();
-            toast('Đã đồng bộ thành công với Wasmer Edge!');
-          } catch (err) {
-            btn.disabled = false;
-            toast(err.message || 'Lỗi đồng bộ với Wasmer.', 'err');
-          }
-        };
-      });
-    }
   }
 
   return {
@@ -3209,6 +3326,80 @@ export function createSmartController(bridge) {
       smartExam = createEmptySmartExam(bridge.getAppMeta());
       ocrPreviewUrl = null;
       logAndSave('Làm mới kỳ thi hiện tại', `Giữ nguyên ${masterDb.teachers.length} GV gốc`);
+      render();
+    },
+    mergeWithServerBundle: (serverBundle) => {
+      const serverTeachers = serverBundle?.masterDb?.teachers || [];
+      const merged = mergeMasterRoster(
+        { teachers: deepClone(serverTeachers), nextCodeNum: serverBundle?.masterDb?.nextCodeNum || 1, updatedAt: new Date().toISOString() },
+        masterDb.teachers,
+        'upsert'
+      );
+      masterDb = merged.db;
+      if (serverBundle?.smartMeta && typeof serverBundle.smartMeta === 'object') {
+        smartMeta = {
+          ...serverBundle.smartMeta,
+          activityLog: [...(smartMeta.activityLog || []), ...(serverBundle.smartMeta.activityLog || [])].slice(0, 200),
+        };
+      }
+      persistAll(true);
+      render();
+      return masterDb.teachers.length;
+    },
+    loadDemoIntoSmart: (demoState) => {
+      const c = demoState?.councils?.[0];
+      if (!c) return;
+      const incoming = (c.teachers || []).map((t) => ({
+        ho: t.ho,
+        ten: t.ten,
+        subject: t.subject,
+        role: t.defaultDuty === 'VP' ? 'VP' : t.defaultDuty === 'GS' ? 'GS' : 'GT',
+        category: t.defaultDuty === 'VP' ? 'Nhân viên' : 'Biên chế',
+        healthLimited: Boolean(t.healthLimited),
+        allowedRoomNames: t.allowedRooms || [],
+        note: t.note || '',
+      }));
+      const res = mergeMasterRoster({ teachers: [], nextCodeNum: 1, updatedAt: new Date().toISOString() }, incoming, 'upsert');
+      masterDb = res.db;
+      smartExam = createEmptySmartExam(bridge.getAppMeta());
+      smartExam.examInfo.examName = 'Kỳ kiểm tra cuối học kỳ 1 (Mẫu)';
+      smartExam.examInfo.schoolYear = '2026 - 2027';
+      const excluded = bridge.getAppMeta().excludedRoomNumbers ?? '13';
+      smartExam.shifts = [
+        {
+          id: nextId('sh'),
+          date: '14/12/2026',
+          weekday: 'Thứ Hai',
+          periodOfDay: 'Sáng',
+          subject: 'Ngữ văn',
+          grade: 'Khối 12',
+          startTime: '07:30',
+          endTime: '09:00',
+          roomCount: 10,
+          roomList: expandRoomListFromCount(10, excluded),
+          confirmed: true,
+        },
+        {
+          id: nextId('sh'),
+          date: '15/12/2026',
+          weekday: 'Thứ Ba',
+          periodOfDay: 'Chiều',
+          subject: 'Toán',
+          grade: 'Khối 12',
+          startTime: '13:30',
+          endTime: '15:00',
+          roomCount: 10,
+          roomList: expandRoomListFromCount(10, excluded),
+          confirmed: true,
+        },
+      ];
+      smartExam.shiftsConfirmed = true;
+      smartExam.confirmedAt = new Date().toISOString();
+      smartExam.filterResult = runSmartFilter(smartExam.shifts, masterDb.teachers, null, null, smartExam.filterConfig, null, null);
+      smartExam.assignment = proposeSmartAssignment(smartExam.shifts, smartExam.filterResult, masterDb.teachers, smartExam.filterConfig, 1001);
+      smartStep = 6;
+      step6SubTab = 'official5';
+      logAndSave('Tải dữ liệu mẫu tổng hợp', `${masterDb.teachers.length} GV · 2 ca thi · 10 phòng`);
       render();
     },
   };

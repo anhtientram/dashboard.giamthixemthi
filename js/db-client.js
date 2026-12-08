@@ -1,17 +1,28 @@
 // js/db-client.js
-// Frontend Database Bridge: Auto-migrates browser localStorage -> Normalized SQLite/MySQL backend,
-// falls back gracefully to localStorage when hosted as static HTML without Python backend.
+// Frontend Database Bridge with Optimistic Concurrency Control (Revision Check),
+// strict dirty tracking (zero blind writes on read-only views/tab switches),
+// and automatic background sync when another device updates the database.
 
 export function createDbClient() {
   let online = false;
   let healthInfo = null;
+  let currentRevision = 0;
+  let dirty = false;
+  let pendingExplicitReset = false;
   let saveTimer = null;
   let inFlightSave = null;
+  let pollTimer = null;
+  let pollInFlight = false;
   let lastSavedAt = null;
   let lastError = '';
-  let onStatusChange = null;
+  let conflictActive = false;
 
-  async function apiJson(url, options = {}) {
+  let onStatusChange = null;
+  let onRemoteUpdateCb = null;
+  let onConflictCb = null;
+  let latestGetBundleFn = null;
+
+  async function rawApiFetch(url, options = {}) {
     const resp = await fetch(url, {
       cache: 'no-store',
       headers: {
@@ -27,8 +38,16 @@ export function createDbClient() {
     } catch {
       throw new Error(`Server trả về dữ liệu không phải JSON (${resp.status})`);
     }
-    if (!resp.ok || data.ok === false) {
-      throw new Error(data.error || `HTTP ${resp.status}`);
+    return { status: resp.status, ok: resp.ok, data };
+  }
+
+  async function apiJson(url, options = {}) {
+    const { status, ok, data } = await rawApiFetch(url, options);
+    if (!ok || data.ok === false) {
+      const err = new Error(data.error || `HTTP ${status}`);
+      err.status = status;
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -43,12 +62,83 @@ export function createDbClient() {
     const hCnt = bundle.smartMeta?.examHistory?.length || 0;
     const tplCnt = (bundle.smartMeta?.councilTemplates?.length || 0) + (bundle.smartMeta?.matrixTemplates?.length || 0);
     const sCnt = bundle.smartExam?.shifts?.length || 0;
-    const cCnt = bundle.classicState?.councils?.reduce((acc, c) => acc + (c.teachers?.length || 0), 0) || 0;
-    return tCnt === 0 && hCnt === 0 && tplCnt === 0 && sCnt === 0 && cCnt === 0;
+    return tCnt === 0 && hCnt === 0 && tplCnt === 0 && sCnt === 0;
   }
 
-  async function init({ getLocalBundle, applyLoadedBundle, onStatus }) {
+  function hasRealLocalData(bundle) {
+    if (!bundle) return false;
+    const tCnt = bundle.masterDb?.teachers?.length || 0;
+    const sCnt = bundle.smartExam?.shifts?.length || 0;
+    const hCnt = bundle.smartMeta?.examHistory?.length || 0;
+    return tCnt > 0 || sCnt > 0 || hCnt > 0;
+  }
+
+  async function checkRemoteVersion() {
+    if (!online || inFlightSave || pollInFlight || conflictActive) return;
+    pollInFlight = true;
+    try {
+      const ver = await apiJson('/api/state/version', { method: 'GET' });
+      const serverRev = Number(ver.revision || 0);
+      if (serverRev > currentRevision) {
+        const loadRes = await apiJson('/api/state/load', { method: 'GET' });
+        const freshBundle = loadRes.bundle || {};
+        if (!dirty && !saveTimer) {
+          currentRevision = Number(freshBundle.revision || serverRev);
+          if (freshBundle.dbInfo) {
+            healthInfo = { ...healthInfo, counts: freshBundle.dbInfo.counts };
+          }
+          if (onRemoteUpdateCb) onRemoteUpdateCb(freshBundle);
+          notifyStatus();
+        } else if (onConflictCb) {
+          conflictActive = true;
+          onConflictCb({
+            reason: 'REMOTE_AHEAD',
+            serverRevision: Number(freshBundle.revision || serverRev),
+            serverUpdatedAt: freshBundle.updatedAt || ver.updatedAt || '',
+            serverBundle: freshBundle,
+            localBundle: latestGetBundleFn ? latestGetBundleFn() : null,
+          });
+        }
+      }
+    } catch {
+      // ignore transient poll failures
+    } finally {
+      pollInFlight = false;
+    }
+  }
+
+  function startPolling() {
+    stopPolling();
+    pollTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        checkRemoteVersion();
+      }
+    }, 6000);
+    window.addEventListener('focus', checkRemoteVersion);
+    document.addEventListener('visibilitychange', handleVisibilityCheck);
+  }
+
+  function handleVisibilityCheck() {
+    if (document.visibilityState === 'visible') {
+      checkRemoteVersion();
+    }
+  }
+
+  function stopPolling() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    window.removeEventListener('focus', checkRemoteVersion);
+    document.removeEventListener('visibilitychange', handleVisibilityCheck);
+  }
+
+  async function init({ getLocalBundle, applyLoadedBundle, onStatus, onRemoteUpdate, onConflict }) {
     onStatusChange = onStatus || null;
+    onRemoteUpdateCb = onRemoteUpdate || null;
+    onConflictCb = onConflict || null;
+    latestGetBundleFn = getLocalBundle || null;
+
     try {
       const health = await apiJson('/api/health', { method: 'GET' });
       online = true;
@@ -57,26 +147,39 @@ export function createDbClient() {
 
       const loadRes = await apiJson('/api/state/load', { method: 'GET' });
       const dbBundle = loadRes.bundle || {};
+      currentRevision = Number(dbBundle.revision || 0);
       const localBundle = getLocalBundle();
 
       let migrated = false;
-      if (isBundleEmpty(dbBundle) && !isBundleEmpty(localBundle)) {
+      // Only migrate localStorage -> DB if server DB is genuinely brand new (revision === 0 & empty)
+      // AND local device holds real user Smart data. Never overwrite populated server DB!
+      if (currentRevision === 0 && isBundleEmpty(dbBundle) && hasRealLocalData(localBundle)) {
         const saveRes = await apiJson('/api/state/save', {
           method: 'POST',
-          body: JSON.stringify(localBundle),
+          body: JSON.stringify({
+            ...localBundle,
+            baseRevision: 0,
+            force: false,
+            explicitReset: false,
+          }),
         });
+        currentRevision = Number(saveRes.revision || 1);
         healthInfo = { ...healthInfo, counts: saveRes.counts };
         lastSavedAt = saveRes.savedAt || new Date().toISOString();
         migrated = true;
-      } else if (!isBundleEmpty(dbBundle) || dbBundle.smartExam || dbBundle.classicState) {
+      } else if (!isBundleEmpty(dbBundle) || currentRevision > 0 || dbBundle.smartExam || dbBundle.classicState) {
         applyLoadedBundle(dbBundle);
         if (dbBundle.dbInfo) {
           healthInfo = { ...healthInfo, counts: dbBundle.dbInfo.counts };
         }
       }
 
+      dirty = false;
+      pendingExplicitReset = false;
+      conflictActive = false;
+      startPolling();
       notifyStatus();
-      return { online: true, migrated, health: healthInfo };
+      return { online: true, migrated, revision: currentRevision, health: healthInfo };
     } catch (err) {
       online = false;
       healthInfo = null;
@@ -86,49 +189,100 @@ export function createDbClient() {
     }
   }
 
-  async function saveNow(bundle) {
+  async function saveNow(bundle, { force = false, explicitReset = false } = {}) {
     if (!online) return null;
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    const payload = {
+      ...bundle,
+      baseRevision: currentRevision,
+      force: Boolean(force),
+      explicitReset: Boolean(explicitReset || pendingExplicitReset),
+    };
     try {
-      const p = apiJson('/api/state/save', {
+      const p = rawApiFetch('/api/state/save', {
         method: 'POST',
-        body: JSON.stringify(bundle),
+        body: JSON.stringify(payload),
       });
       inFlightSave = p;
-      const res = await p;
+      notifyStatus();
+      const { status, ok, data } = await p;
       inFlightSave = null;
-      lastSavedAt = res.savedAt || new Date().toISOString();
-      if (healthInfo) healthInfo.counts = res.counts || healthInfo.counts;
+
+      if (status === 409 && data?.conflict) {
+        dirty = true;
+        conflictActive = true;
+        lastError = 'Xung đột đồng bộ từ thiết bị khác';
+        notifyStatus();
+        if (onConflictCb) {
+          onConflictCb({
+            reason: data.reason || 'REVISION_CONFLICT',
+            serverRevision: Number(data.serverRevision || currentRevision),
+            serverUpdatedAt: data.serverUpdatedAt || '',
+            serverBundle: data.bundle || null,
+            localBundle: bundle,
+          });
+        }
+        return { conflict: true, ...data };
+      }
+
+      if (!ok || data.ok === false) {
+        throw new Error(data.error || `HTTP ${status}`);
+      }
+
+      currentRevision = Number(data.revision || currentRevision + 1);
+      dirty = false;
+      pendingExplicitReset = false;
+      conflictActive = false;
+      lastSavedAt = data.savedAt || new Date().toISOString();
+      if (healthInfo) healthInfo.counts = data.counts || healthInfo.counts;
       lastError = '';
       notifyStatus();
-      return res;
+      return data;
     } catch (err) {
       inFlightSave = null;
-      lastError = err?.message || 'Lỗi lưu DB';
+      lastError = err?.message || 'Lỗi lưu dữ liệu';
       notifyStatus();
       return null;
     }
   }
 
-  function scheduleSave(getBundleFn) {
+  function scheduleSave(getBundleFn, { explicitReset = false } = {}) {
+    latestGetBundleFn = getBundleFn || latestGetBundleFn;
     if (!online) return;
+    dirty = true;
+    if (explicitReset) pendingExplicitReset = true;
+    notifyStatus();
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       saveTimer = null;
-      saveNow(getBundleFn());
-    }, 380);
+      if (dirty && !conflictActive && latestGetBundleFn) {
+        saveNow(latestGetBundleFn(), { explicitReset: pendingExplicitReset });
+      }
+    }, 400);
   }
 
   function flushKeepalive(getBundleFn) {
-    if (!online) return;
+    // CRITICAL SAFETY RULE: Never write on tab blur / unload unless THIS tab actually made local edits!
+    if (!online || !dirty || conflictActive) return;
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
+    const bundle = getBundleFn ? getBundleFn() : latestGetBundleFn ? latestGetBundleFn() : null;
+    if (!bundle) return;
     try {
       fetch('/api/state/save', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(getBundleFn()),
+        body: JSON.stringify({
+          ...bundle,
+          baseRevision: currentRevision,
+          force: false,
+          explicitReset: pendingExplicitReset,
+        }),
         keepalive: true,
       }).catch(() => {});
     } catch {
@@ -136,59 +290,79 @@ export function createDbClient() {
     }
   }
 
-  async function refreshStats() {
-    if (!online) throw new Error('Đang chạy chế độ Offline (chỉ có localStorage). Hãy khởi động server.py để dùng SQLite/MySQL.');
-    const stats = await apiJson('/api/db/stats', { method: 'GET' });
-    healthInfo = { ...healthInfo, ...stats };
+  function acceptServerRevision(newRev) {
+    currentRevision = Number(newRev || currentRevision);
+    dirty = false;
+    pendingExplicitReset = false;
+    conflictActive = false;
+    lastError = '';
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
     notifyStatus();
-    return stats;
   }
 
-  async function syncDirect(direction = 'bidirectional') {
-    const res = await apiJson('/api/db/sync', {
-      method: 'POST',
-      body: JSON.stringify({ direction }),
-    });
-    await refreshStats();
-    return res;
-  }
-
-  async function syncRemoteWasmer({ remoteUrl, syncToken = '', direction = 'bidirectional' }) {
-    const res = await apiJson('/api/db/remote-sync', {
-      method: 'POST',
-      body: JSON.stringify({ remoteUrl, syncToken, direction }),
-    });
-    await refreshStats();
-    return res;
+  async function pullLatestFromServer() {
+    if (!online) return null;
+    const loadRes = await apiJson('/api/state/load', { method: 'GET' });
+    const bundle = loadRes.bundle || {};
+    acceptServerRevision(bundle.revision || currentRevision);
+    return bundle;
   }
 
   function getStatus() {
     if (!online) {
       return {
         online: false,
-        label: 'Browser Cache',
-        badgeText: '💾 Trình duyệt',
-        primaryDialect: 'localStorage',
-        secondaryDialect: null,
+        syncText: 'Lưu trên trình duyệt',
+        syncTone: 'offline',
+        revision: currentRevision,
+        dirty,
+        saving: false,
+        conflict: false,
         counts: null,
         lastSavedAt,
         lastError,
       };
     }
-    const pri = healthInfo?.primaryDialect === 'mysql' ? 'MySQL' : 'SQLite';
-    const sec = healthInfo?.secondaryDialect === 'sqlite' ? 'SQLite' : healthInfo?.secondaryDialect === 'mysql' ? 'MySQL' : null;
+    if (conflictActive) {
+      return {
+        online: true,
+        syncText: 'Cần đồng bộ lại',
+        syncTone: 'warn',
+        revision: currentRevision,
+        dirty,
+        saving: false,
+        conflict: true,
+        counts: healthInfo?.counts || {},
+        lastSavedAt,
+        lastError,
+      };
+    }
+    if (inFlightSave || dirty) {
+      return {
+        online: true,
+        syncText: 'Đang lưu đồng bộ...',
+        syncTone: 'saving',
+        revision: currentRevision,
+        dirty,
+        saving: true,
+        conflict: false,
+        counts: healthInfo?.counts || {},
+        lastSavedAt,
+        lastError,
+      };
+    }
     return {
       online: true,
-      label: sec ? `${pri} + ${sec}` : pri,
-      badgeText: sec ? `🗄️ ${pri} + ${sec}` : `🗄️ ${pri}`,
-      mode: healthInfo?.mode || 'sqlite',
-      primaryDialect: healthInfo?.primaryDialect || 'sqlite',
-      secondaryDialect: healthInfo?.secondaryDialect || null,
-      hasMysqlEnv: Boolean(healthInfo?.hasMysqlEnv),
-      sqlitePath: healthInfo?.sqlitePath || '',
-      warning: healthInfo?.warning || '',
+      syncText: 'Đã đồng bộ',
+      syncTone: 'ok',
+      revision: currentRevision,
+      dirty: false,
+      saving: false,
+      conflict: false,
       counts: healthInfo?.counts || {},
-      syncHistory: healthInfo?.syncHistory || [],
       lastSavedAt,
       lastError,
     };
@@ -199,12 +373,13 @@ export function createDbClient() {
     saveNow,
     scheduleSave,
     flushKeepalive,
-    refreshStats,
-    syncDirect,
-    syncRemoteWasmer,
+    acceptServerRevision,
+    pullLatestFromServer,
+    checkRemoteVersion,
+    stopPolling,
+    isDirty: () => dirty,
+    getRevision: () => currentRevision,
     getStatus,
-    getDownloadSqliteUrl: () => '/api/db/download-sqlite',
-    getDumpSqlUrl: (dialect = 'mysql') => `/api/db/dump-sql?dialect=${encodeURIComponent(dialect)}`,
     waitPending: () => inFlightSave,
   };
 }

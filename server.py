@@ -22,7 +22,7 @@ if str(APP_DIR) not in sys.path:
 
 from db.adapters import DatabaseAdapter, MySQLAdapter, SQLiteAdapter, create_adapters
 from db.config import load_db_config
-from db.repository import ExamRepository
+from db.repository import ExamRepository, StateConflictError
 from db.sync import sync_direct, sync_with_remote_wasmer
 
 CONFIG: Dict[str, Any] = {}
@@ -123,6 +123,13 @@ class ExamServerHandler(SimpleHTTPRequestHandler):
             )
             return
 
+        if path == "/api/state/version":
+            try:
+                self._send_json({"ok": True, **REPO.get_revision_info()})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 500)
+            return
+
         if path == "/api/state/load":
             try:
                 bundle = REPO.load_full_bundle()
@@ -220,8 +227,28 @@ class ExamServerHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/state/save":
             try:
-                res = REPO.save_full_bundle(body)
+                base_revision = body.get("baseRevision")
+                force = bool(body.get("force", False))
+                explicit_reset = bool(body.get("explicitReset", False))
+                res = REPO.save_full_bundle(
+                    body,
+                    base_revision=base_revision,
+                    force=force,
+                    explicit_reset=explicit_reset,
+                )
                 self._send_json({"ok": True, **res})
+            except StateConflictError as conflict:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "conflict": True,
+                        "reason": conflict.reason,
+                        "serverRevision": conflict.server_revision,
+                        "serverUpdatedAt": conflict.server_updated_at,
+                        "bundle": conflict.bundle,
+                    },
+                    409,
+                )
             except Exception as exc:
                 import traceback
                 traceback.print_exc(file=sys.stderr)
