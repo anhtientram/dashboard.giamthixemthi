@@ -10,6 +10,7 @@ export const DEFAULT_RULES = {
   avoidSameSubjectPair: true,
   balanceRoles: true,
   respectWeakHealth: true,
+  exactRoomProctorsOnly: true,
 };
 
 function createRng(seed) {
@@ -344,7 +345,7 @@ export function scheduleCouncil(council, options = {}) {
       numGt2 = pCount - m;
     } else if (pCount > 2 * m) {
       numGt2 = m;
-      numGt3 = pCount - 2 * m;
+      numGt3 = rules.exactRoomProctorsOnly ? 0 : pCount - 2 * m;
     }
 
     const gt2RoomIds = selectGt2RoomIds(rooms, numGt2, sIdx, pinnedGt2RoomIds);
@@ -548,9 +549,13 @@ export function scheduleCouncil(council, options = {}) {
     }
 
     // Constructive placement per session
+    const assignedTotalSoFar = new Map();
     for (let sIdx = 0; sIdx < sessionInfos.length; sIdx++) {
       const info = sessionInfos[sIdx];
       const placedSet = new Set(sol[sIdx].filter(Boolean));
+      placedSet.forEach((tid) => {
+        assignedTotalSoFar.set(tid, (assignedTotalSoFar.get(tid) || 0) + 1);
+      });
       const unplaced = info.activeTeachers.filter((t) => !placedSet.has(t.id));
 
       const weakFirst = shuffled(
@@ -560,7 +565,7 @@ export function scheduleCouncil(council, options = {}) {
       const others = shuffled(
         unplaced.filter((t) => !(t.healthLimited && t.allowedRooms?.length > 0)),
         rng
-      );
+      ).sort((a, b) => (assignedTotalSoFar.get(a.id) || 0) - (assignedTotalSoFar.get(b.id) || 0));
       const orderedTeachers = [...weakFirst, ...others];
 
       for (const t of orderedTeachers) {
@@ -641,6 +646,7 @@ export function scheduleCouncil(council, options = {}) {
 
         if (bestSlotIdx >= 0) {
           sol[sIdx][bestSlotIdx] = t.id;
+          assignedTotalSoFar.set(t.id, (assignedTotalSoFar.get(t.id) || 0) + 1);
           const sl = info.slots[bestSlotIdx];
           if (sl.roomId) {
             const rv = `${t.id}|${sl.roomId}`;

@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS exams (
   filter_config_json TEXT NOT NULL DEFAULT '{}',
   matrix_data_json TEXT,
   manual_match_overrides_json TEXT NOT NULL DEFAULT '{}',
+  leave_data_json TEXT,
+  leave_match_overrides_json TEXT NOT NULL DEFAULT '{}',
   filter_result_json TEXT,
   assignment_seed INTEGER,
   assignment_generated_at TEXT,

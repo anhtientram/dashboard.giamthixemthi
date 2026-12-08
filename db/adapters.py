@@ -46,6 +46,8 @@ TABLE_COLUMNS: Dict[str, Tuple[str, ...]] = {
         "filter_config_json",
         "matrix_data_json",
         "manual_match_overrides_json",
+        "leave_data_json",
+        "leave_match_overrides_json",
         "filter_result_json",
         "assignment_seed",
         "assignment_generated_at",
@@ -348,6 +350,11 @@ class SQLiteAdapter(DatabaseAdapter):
         with self.lock:
             assert self._conn is not None
             self._conn.executescript(sql_text)
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(exams)").fetchall()}
+            if "leave_data_json" not in cols:
+                self._conn.execute("ALTER TABLE exams ADD COLUMN leave_data_json TEXT;")
+            if "leave_match_overrides_json" not in cols:
+                self._conn.execute("ALTER TABLE exams ADD COLUMN leave_match_overrides_json TEXT NOT NULL DEFAULT '{}';")
             self._conn.commit()
 
     def query_all(self, sql: str, params: Sequence[Any] = ()) -> List[Dict[str, Any]]:
@@ -483,6 +490,15 @@ class MySQLAdapter(DatabaseAdapter):
             cur = self._conn.cursor()
             for stmt in stmts:
                 cur.execute(stmt)
+            try:
+                cur.execute("SHOW COLUMNS FROM exams")
+                existing_cols = {row.get("Field") if isinstance(row, dict) else row[0] for row in cur.fetchall()}
+                if "leave_data_json" not in existing_cols:
+                    cur.execute("ALTER TABLE exams ADD COLUMN leave_data_json LONGTEXT NULL AFTER manual_match_overrides_json")
+                if "leave_match_overrides_json" not in existing_cols:
+                    cur.execute("ALTER TABLE exams ADD COLUMN leave_match_overrides_json LONGTEXT NULL AFTER leave_data_json")
+            except Exception:
+                pass
             self._conn.commit()
             cur.close()
 

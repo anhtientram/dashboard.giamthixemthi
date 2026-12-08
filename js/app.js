@@ -31,6 +31,12 @@ import {
   scheduleCouncil,
 } from './scheduler.js';
 import { createDbClient } from './db-client.js';
+import {
+  importLeaveScheduleXlsx,
+  isTeacherOnLeaveForShift,
+  matchMatrixToMaster,
+  normalizePeriodOfDay,
+} from './smart-filter.js';
 import { createSmartController } from './smart-ui.js';
 import { buildFullSmartBackupPayload } from './store-smart.js';
 import {
@@ -1506,6 +1512,10 @@ function renderStep3(main, council) {
           <p class="card-desc"><code>x</code> = Tham gia coi thi phòng thi · <code>VP</code> = Trực văn phòng · <code>GS</code> = Giám sát hội đồng · <code>—</code> = Không coi buổi này.</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <label class="btn btn-sm btn-outline" style="cursor:pointer" title="Nhập Danh sách GV nghỉ coi thi (.xlsx / .csv) để tự động loại khỏi buổi nghỉ">
+            🚫 Đối chiếu GV nghỉ (.xlsx)
+            <input type="file" id="classic-leave-inp" accept=".xlsx,.xls,.csv" style="display:none" />
+          </label>
           <button class="btn btn-sm btn-outline" id="btn-all-x">Đặt tất cả = x</button>
           <button class="btn btn-sm btn-outline" id="btn-hv-vp">Đặt Học vụ = VP</button>
         </div>
@@ -1640,6 +1650,51 @@ function renderStep3(main, council) {
     toast('Đã đặt cán bộ Học vụ trực VP.');
   };
 
+  document.getElementById('classic-leave-inp').onchange = async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    try {
+      const lv = await importLeaveScheduleXlsx(await f.arrayBuffer(), f.name);
+      const lvMatch = matchMatrixToMaster(lv, teachers, {});
+      let clearedSlots = 0;
+      const affectedTeachers = new Set();
+      sessions.forEach((s) => {
+        const hint = stripAccentsUpper(`${s.periodOfDay || ''} ${s.code || ''} ${s.subject || ''} ${s.weekday || ''}`);
+        const inferredPeriod = s.periodOfDay
+          ? normalizePeriodOfDay(s.periodOfDay)
+          : hint.includes('CHIỀU') || hint.includes('CHIEU')
+            ? 'Chiều'
+            : hint.includes('TỐI') || hint.includes('TOI')
+              ? 'Tối'
+              : 'Sáng';
+        const shiftProbe = {
+          date: s.date || '',
+          weekday: s.weekday || '',
+          periodOfDay: inferredPeriod,
+        };
+        teachers.forEach((t) => {
+          const chk = isTeacherOnLeaveForShift(t.id, shiftProbe, lv, lvMatch);
+          if (chk.onLeave) {
+            if (!council.dutyMatrix[t.id]) council.dutyMatrix[t.id] = {};
+            if (council.dutyMatrix[t.id][s.id]) {
+              council.dutyMatrix[t.id][s.id] = '';
+              clearedSlots++;
+              affectedTeachers.add(t.id);
+            }
+          }
+        });
+      });
+      council.schedule = null;
+      render();
+      toast(
+        `Đã đối chiếu file nghỉ (${lvMatch.stats.matchedCount}/${lv.rows.length} GV khớp): bỏ phân công ${clearedSlots} lượt của ${affectedTeachers.size} GV.`,
+        clearedSlots > 0 ? 'ok' : 'warn'
+      );
+    } catch (err) {
+      toast(`Lỗi đọc file GV nghỉ: ${err.message}`, 'err');
+    }
+  };
+
   document.getElementById('btn-prev-3').onclick = () => {
     currentStep = 2;
     render();
@@ -1692,6 +1747,7 @@ function renderStep4(main, council) {
     council.sessions.find((s) => s.id === activeSessionTabId) || council.sessions[0];
 
   const ruleDefs = [
+    ['exactRoomProctorsOnly', 'Chỉ lấy đủ số GT cho số phòng quy định (2 GT/phòng, không lấy dư sang GT3)'],
     ['noRoomRepeat', 'Không lặp lại phòng thi đã coi ở buổi khác'],
     ['noPairRepeat', 'Không xếp 2 giám thị coi chung cặp lặp lại'],
     ['avoidOwnSubject', 'Tránh xếp GV coi trùng môn mình dạy (ưu tiên đẩy sang GT2 nếu thiếu người)'],
@@ -2286,7 +2342,7 @@ function renderStep5(main, council) {
       if (docId === 'f1a') {
         downloadBlob(await buildFile1A_AssignmentXlsx(council, schedule, state.appMeta), names.f1a);
       } else if (docId === 'f1b') {
-        downloadBlob(await buildFile1B_DecisionRosterXlsx(council, state.appMeta), names.f1b);
+        downloadBlob(await buildFile1B_DecisionRosterXlsx(council, state.appMeta, schedule), names.f1b);
       } else if (docId === 'f2') {
         downloadBlob(await buildFile2_ExamPaperReceiptXlsx(council, schedule, state.appMeta), names.f2);
       } else if (docId === 'f3') {
@@ -2395,11 +2451,7 @@ function syncSmartToClassicCouncil(smartExam, masterDb) {
   });
   const schedSessions = {};
   confirmedShifts.forEach((s) => {
-    const fShift = smartExam.filterResult?.perShift?.[s.id];
     const sAssign = smartExam.assignment?.shifts?.[s.id] || { rooms: {}, reserves: [], vp: [], gs: [] };
-    (fShift?.eligibleForRooms || []).forEach((e) => {
-      if (dutyMatrix[e.teacherId]) dutyMatrix[e.teacherId][s.id] = 'x';
-    });
     (sAssign.vp || []).forEach((id) => {
       if (dutyMatrix[id]) dutyMatrix[id][s.id] = 'VP';
     });
@@ -2421,20 +2473,32 @@ function syncSmartToClassicCouncil(smartExam, masterDb) {
     });
   });
 
+  // Chỉ giữ lại các giáo viên thực tế có tham gia coi thi / trực VP / GS ít nhất 1 ca
+  const activeTeachers = teachers.filter((t) => {
+    const dm = dutyMatrix[t.id] || {};
+    return Object.values(dm).some((v) => v === 'x' || v === 'VP' || v === 'GS');
+  });
+  const finalTeachers = activeTeachers.length > 0 ? activeTeachers : teachers;
+  const finalTeacherIds = new Set(finalTeachers.map((t) => t.id));
+  const finalDutyMatrix = {};
+  finalTeacherIds.forEach((id) => {
+    if (dutyMatrix[id]) finalDutyMatrix[id] = dutyMatrix[id];
+  });
+
   const existingIdx = state.councils.findIndex((c) => c.id === `smart_${smartExam.id}`);
   const syncedCouncil = {
     id: `smart_${smartExam.id}`,
     name: `${info.councilName || 'Smart Allocation'}`,
-    cohortTitle: smartExam.formConfig?.subTitle || info.examName || '',
+    cohortTitle: info.examName || info.councilName || '',
     examTitle: smartExam.formConfig?.mainTitle || 'DANH SÁCH GIÁM THỊ COI THI',
     schoolYear: info.schoolYear || '2026 - 2027',
     decisionText: `(đính kèm quyết định của ${[info.orgLine2, info.orgLine3].filter(Boolean).join(' - ')})`,
     sessionTimeInfo: info.examPeriodText || '* BUỔI SÁNG: (Bắt đầu từ: 7g30)',
     arrivalNote: smartExam.formConfig?.footerText || '- Giám thị có mặt tại hội đồng thi đúng giờ quy định',
-    teachers,
+    teachers: finalTeachers,
     rooms,
     sessions,
-    dutyMatrix,
+    dutyMatrix: finalDutyMatrix,
     pins: {},
     schedule: {
       generatedAt: new Date().toISOString(),

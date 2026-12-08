@@ -75,6 +75,86 @@ export function getOrgHeader(appMeta = {}) {
   return { line1, line2, line3, combinedUnit };
 }
 
+function splitHeaderAndSchoolYear(council) {
+  const examTitle = String(council.examTitle || 'HỘI ĐỒNG COI KIỂM TRA').trim();
+  const rawCohort = String(council.cohortTitle || council.name || '').trim();
+  const yearMatch = rawCohort.match(/(?:[-–|]\s*)?NĂM HỌC\s*[:\-]?\s*(.+)$/i);
+  const cleanCohort = rawCohort.replace(/\s*(?:[-–|]\s*)?NĂM HỌC\s*[:\-]?.+$/i, '').trim();
+  const yr = String(council.schoolYear || (yearMatch ? yearMatch[1] : '') || '2026 - 2027').trim();
+  const headerLine =
+    cleanCohort && cleanCohort.toUpperCase() !== examTitle.toUpperCase()
+      ? `${examTitle} - ${cleanCohort}`
+      : examTitle;
+  return {
+    examTitle,
+    cleanCohort: cleanCohort || council.name || '',
+    schoolYear: yr,
+    schoolYearLine: `NĂM HỌC ${yr}`,
+    headerLine,
+  };
+}
+
+/**
+ * Resolves File 1B roster & duty marks using actual assigned rooms (or dutyMatrix if unscheduled),
+ * keeping ONLY teachers who actually have an active duty ('x', 'VP', 'GS') in at least one session.
+ */
+function getEffectiveFile1BRoster(council, schedule = null) {
+  const sessions = council.sessions || [];
+  const teachers = council.teachers || [];
+  const dutyMatrix = council.dutyMatrix || {};
+  const hasSchedule = Boolean(schedule && schedule.sessions && Object.keys(schedule.sessions).length > 0);
+
+  const sessionAssignedSets = new Map();
+  if (hasSchedule) {
+    sessions.forEach((s) => {
+      const assigned = new Set();
+      const sa = schedule.sessions[s.id];
+      if (sa) {
+        Object.values(sa.rooms || {}).forEach((pair) => {
+          if (pair?.gt1) assigned.add(pair.gt1);
+          if (pair?.gt2) assigned.add(pair.gt2);
+        });
+        (sa.gt3 || []).forEach((id) => {
+          if (id) assigned.add(id);
+        });
+      }
+      sessionAssignedSets.set(s.id, assigned);
+    });
+  }
+
+  const effectiveMarks = {};
+  const activeTeachers = [];
+
+  teachers.forEach((t) => {
+    const marks = {};
+    let hasAnyDuty = false;
+    sessions.forEach((s) => {
+      const rawMk = dutyMatrix[t.id]?.[s.id] || '';
+      let mk = '';
+      if (hasSchedule) {
+        const assignedSet = sessionAssignedSets.get(s.id);
+        if (assignedSet && assignedSet.has(t.id)) {
+          mk = 'x';
+        } else if (rawMk === 'VP' || rawMk === 'GS') {
+          mk = rawMk;
+        }
+      } else {
+        mk = rawMk;
+      }
+      marks[s.id] = mk;
+      if (mk === 'x' || mk === 'VP' || mk === 'GS') {
+        hasAnyDuty = true;
+      }
+    });
+    if (hasAnyDuty) {
+      effectiveMarks[t.id] = marks;
+      activeTeachers.push(t);
+    }
+  });
+
+  return { teachers: activeTeachers, effectiveMarks };
+}
+
 // ============================================================================
 // FILE 1A: DANH SÁCH PHÂN CÔNG GIÁM THỊ COI THI (Từng buổi + Tổng hợp theo GV)
 // ============================================================================
@@ -277,10 +357,10 @@ export async function buildFile1A_AssignmentXlsx(council, schedule, appMeta) {
 // ============================================================================
 // FILE 1B: DANH SÁCH GIÁM THỊ ĐÍNH KÈM QUYẾT ĐỊNH (Mẫu DS GIÁM THỊ COI THI_HK1.xlsx)
 // ============================================================================
-export async function buildFile1B_DecisionRosterXlsx(council, appMeta) {
+export async function buildFile1B_DecisionRosterXlsx(council, appMeta, schedule = null) {
   const sessions = council.sessions || [];
-  const teachers = council.teachers || [];
-  const dutyMatrix = council.dutyMatrix || {};
+  const { teachers, effectiveMarks } = getEffectiveFile1BRoster(council, schedule);
+  const hdrMeta = splitHeaderAndSchoolYear(council);
   const org = getOrgHeader(appMeta);
   const totalCols = Math.max(6, 4 + sessions.length + 1); // A..D + sessions + GHI CHÚ
   const lastCol = colIndexToLetters(totalCols);
@@ -311,7 +391,7 @@ export async function buildFile1B_DecisionRosterXlsx(council, appMeta) {
     },
     { height: 8, cells: {} },
     { height: 22, cells: { 1: { v: council.examTitle || 'DANH SÁCH GIÁM THỊ COI THI', s: 'title' } } },
-    { height: 20, cells: { 1: { v: `${council.cohortTitle || council.name} - NĂM HỌC ${council.schoolYear || '2026 - 2027'}`, s: 'subtitle' } } },
+    { height: 20, cells: { 1: { v: `${hdrMeta.cleanCohort} - ${hdrMeta.schoolYearLine}`, s: 'subtitle' } } },
     { height: 18, cells: { 1: { v: council.decisionText || '', s: 'meta' } } },
     // Row 8..12: 5-row header matching DS GIÁM THỊ COI THI_HK1.xlsx
     {
@@ -407,7 +487,7 @@ export async function buildFile1B_DecisionRosterXlsx(council, appMeta) {
     const rNum = firstTeacherRow + idx;
     const isAllGS =
       sessions.length > 0 &&
-      sessions.every((s) => (dutyMatrix[t.id]?.[s.id] || '') === 'GS');
+      sessions.every((s) => (effectiveMarks[t.id]?.[s.id] || '') === 'GS');
 
     const cells = {
       1: { v: idx + 1, s: 'tdCenter' },
@@ -418,7 +498,7 @@ export async function buildFile1B_DecisionRosterXlsx(council, appMeta) {
 
     if (isAllGS) {
       cells[5] = {
-        v: `GIÁM SÁT HỘI ĐỒNG THI ${council.cohortTitle || council.name}`.toUpperCase(),
+        v: `GIÁM SÁT HỘI ĐỒNG THI ${hdrMeta.cleanCohort || council.name}`.toUpperCase(),
         s: 'tdBanner',
       };
       if (sessions.length > 1) {
@@ -426,7 +506,7 @@ export async function buildFile1B_DecisionRosterXlsx(council, appMeta) {
       }
     } else {
       sessions.forEach((s, sIdx) => {
-        const mk = dutyMatrix[t.id]?.[s.id] || '';
+        const mk = effectiveMarks[t.id]?.[s.id] || '';
         cells[5 + sIdx] = {
           v: mk === 'GS' ? 'GS' : mk,
           s: mk === 'VP' || mk === 'GS' ? 'tdBoldCenter' : 'tdCenter',
@@ -437,8 +517,8 @@ export async function buildFile1B_DecisionRosterXlsx(council, appMeta) {
     rows.push({ height: 20, cells });
   });
 
-  const lastTeacherRow = firstTeacherRow + Math.max(0, teachers.length - 1);
-  const totalStartRow = lastTeacherRow + 1;
+  const lastTeacherRow = teachers.length > 0 ? firstTeacherRow + teachers.length - 1 : firstTeacherRow - 1;
+  const totalStartRow = firstTeacherRow + teachers.length;
 
   // Compute total student count across council rooms
   const totalStudents = (council.rooms || []).reduce((sum, r) => sum + (Number(r.studentCount) || 0), 0);
@@ -474,14 +554,16 @@ export async function buildFile1B_DecisionRosterXlsx(council, appMeta) {
       ...Object.fromEntries(
         sessions.map((s, i) => {
           const colL = colIndexToLetters(5 + i);
-          const xCount = teachers.filter((t) => (dutyMatrix[t.id]?.[s.id] || '') === 'x').length;
+          const xCount = teachers.filter((t) => (effectiveMarks[t.id]?.[s.id] || '') === 'x').length;
           return [
             5 + i,
-            {
-              f: `COUNTIF(${colL}${firstTeacherRow}:${colL}${lastTeacherRow},"x")`,
-              v: xCount,
-              s: 'totalNum',
-            },
+            teachers.length > 0
+              ? {
+                  f: `COUNTIF(${colL}${firstTeacherRow}:${colL}${lastTeacherRow},"x")`,
+                  v: xCount,
+                  s: 'totalNum',
+                }
+              : { v: 0, s: 'totalNum' },
           ];
         })
       ),
@@ -533,6 +615,7 @@ export async function buildFile2_ExamPaperReceiptXlsx(council, schedule, appMeta
   const tMap = buildTeacherMap(council);
   const sessions = council.sessions || [];
   const extra = Number(appMeta.extraPapersPerRoom) || 0;
+  const hdrMeta = splitHeaderAndSchoolYear(council);
   const sheets = [];
 
   sessions.forEach((sess, idx) => {
@@ -543,7 +626,8 @@ export async function buildFile2_ExamPaperReceiptXlsx(council, schedule, appMeta
       { height: 18, cells: { 1: { v: 'CỘNG HOÀ XÃ HỘI CHỦ NGHĨA VIỆT NAM', s: 'quocHieu' } } },
       { height: 18, cells: { 1: { v: 'Độc lập - Tự do - Hạnh phúc', s: 'tieuNgu' } } },
       { height: 14, cells: { 1: { v: '-----', s: 'orgName' } } },
-      { height: 20, cells: { 1: { v: `${council.examTitle || 'HỘI ĐỒNG COI KIỂM TRA'} - ${council.cohortTitle || council.name}`, s: 'subtitle' } } },
+      { height: 20, cells: { 1: { v: hdrMeta.headerLine, s: 'subtitle' } } },
+      { height: 19, cells: { 1: { v: hdrMeta.schoolYearLine, s: 'subtitle' } } },
       { height: 24, cells: { 1: { v: 'BIÊN BẢN GIAO NHẬN ĐỀ THI', s: 'title' } } },
       { height: 8, cells: {} },
       {
@@ -572,7 +656,7 @@ export async function buildFile2_ExamPaperReceiptXlsx(council, schedule, appMeta
     ];
 
     let totalPapers = 0;
-    const firstDataRow = 10;
+    const firstDataRow = 11;
     rooms.forEach((rm, rIdx) => {
       const cell = sessAssign.rooms?.[rm.id] || {};
       const t1 = cell.gt1 ? tMap.get(cell.gt1) : null;
@@ -628,15 +712,16 @@ export async function buildFile2_ExamPaperReceiptXlsx(council, schedule, appMeta
         'A3:E3',
         'A4:E4',
         'A5:E5',
-        'D7:E7',
-        'A8:C8',
+        'A6:E6',
         'D8:E8',
+        'A9:C9',
+        'D9:E9',
         `A${totalRow}:B${totalRow}`,
         `A${sigRow}:C${sigRow}`,
         `D${sigRow}:E${sigRow}`,
       ],
       pageSetup: { orientation: 'portrait' },
-      printTitles: '$1:$9',
+      printTitles: '$1:$10',
     });
   });
 
@@ -961,7 +1046,7 @@ export async function buildAllFilesZip(council, schedule, appMeta) {
   const slug = safeFilePart(council.name);
   const [f1a, f1b, f2, f3, f4] = await Promise.all([
     buildFile1A_AssignmentXlsx(council, schedule, appMeta),
-    buildFile1B_DecisionRosterXlsx(council, appMeta),
+    buildFile1B_DecisionRosterXlsx(council, appMeta, schedule),
     buildFile2_ExamPaperReceiptXlsx(council, schedule, appMeta),
     buildFile3_PaperCollectionXlsx(council, schedule, appMeta),
     buildFile4_AttendanceXlsx(council, schedule, appMeta),
@@ -1014,8 +1099,8 @@ export function renderPreviewHtml(docType, sessionIdOrAll, council, schedule, ap
   const org = getOrgHeader(appMeta);
 
   if (docType === 'f1b') {
-    const teachers = council.teachers || [];
-    const dutyMatrix = council.dutyMatrix || {};
+    const { teachers, effectiveMarks } = getEffectiveFile1BRoster(council, schedule);
+    const hdrMeta = splitHeaderAndSchoolYear(council);
 
     // Group consecutive sessions with same weekday+date
     const dateGroups = [];
@@ -1054,7 +1139,7 @@ export function renderPreviewHtml(docType, sessionIdOrAll, council, schedule, ap
           </div>
         </div>
         <div class="doc-main-title">${esc(council.examTitle || 'DANH SÁCH GIÁM THỊ COI THI')}</div>
-        <div class="doc-sub-title">${esc(council.cohortTitle || council.name)} - NĂM HỌC ${esc(council.schoolYear)}</div>
+        <div class="doc-sub-title">${esc(hdrMeta.cleanCohort)} - ${esc(hdrMeta.schoolYearLine)}</div>
         <div class="doc-decision">${esc(council.decisionText)}</div>
         <table class="doc-table compact">
           <thead>
@@ -1088,7 +1173,7 @@ export function renderPreviewHtml(docType, sessionIdOrAll, council, schedule, ap
             </tr>
             ${teachers
               .map((t, idx) => {
-                const isAllGS = sessions.length > 0 && sessions.every((s) => (dutyMatrix[t.id]?.[s.id] || '') === 'GS');
+                const isAllGS = sessions.length > 0 && sessions.every((s) => (effectiveMarks[t.id]?.[s.id] || '') === 'GS');
                 return `<tr>
                   <td class="c">${idx + 1}</td>
                   <td>${esc(t.ho)}</td>
@@ -1096,10 +1181,10 @@ export function renderPreviewHtml(docType, sessionIdOrAll, council, schedule, ap
                   <td class="c">${esc(t.subject)}</td>
                   ${
                     isAllGS
-                      ? `<td colspan="${sessions.length}" class="c gs-banner">GIÁM SÁT HỘI ĐỒNG THI ${esc(council.cohortTitle || council.name)}</td>`
+                      ? `<td colspan="${sessions.length}" class="c gs-banner">GIÁM SÁT HỘI ĐỒNG THI ${esc(hdrMeta.cleanCohort || council.name)}</td>`
                       : sessions
                           .map((s) => {
-                            const mk = dutyMatrix[t.id]?.[s.id] || '';
+                            const mk = effectiveMarks[t.id]?.[s.id] || '';
                             return `<td class="c ${mk === 'VP' || mk === 'GS' ? 'b' : ''}">${esc(mk)}</td>`;
                           })
                           .join('')
@@ -1130,7 +1215,7 @@ export function renderPreviewHtml(docType, sessionIdOrAll, council, schedule, ap
               <td colspan="2" class="c b">Giám thị</td>
               ${sessions
                 .map((s) => {
-                  const cnt = teachers.filter((t) => (dutyMatrix[t.id]?.[s.id] || '') === 'x').length;
+                  const cnt = teachers.filter((t) => (effectiveMarks[t.id]?.[s.id] || '') === 'x').length;
                   return `<td class="c b">${cnt}</td>`;
                 })
                 .join('')}
@@ -1214,6 +1299,7 @@ export function renderPreviewHtml(docType, sessionIdOrAll, council, schedule, ap
       }
 
       if (docType === 'f2') {
+        const hdrMeta = splitHeaderAndSchoolYear(council);
         let total = 0;
         const rowsHtml = rooms
           .map((rm, rIdx) => {
@@ -1236,7 +1322,8 @@ export function renderPreviewHtml(docType, sessionIdOrAll, council, schedule, ap
               <div><strong>CỘNG HOÀ XÃ HỘI CHỦ NGHĨA VIỆT NAM</strong></div>
               <div class="doc-tieu-ngu"><strong>Độc lập - Tự do - Hạnh phúc</strong></div>
               <div>-----</div>
-              <div><strong>${esc(council.examTitle || 'HỘI ĐỒNG COI KIỂM TRA')} - ${esc(council.cohortTitle || council.name)}</strong></div>
+              <div><strong>${esc(hdrMeta.headerLine)}</strong></div>
+              <div><strong>${esc(hdrMeta.schoolYearLine)}</strong></div>
             </div>
             <div class="doc-main-title">BIÊN BẢN GIAO NHẬN ĐỀ THI</div>
             <div class="doc-meta-row">

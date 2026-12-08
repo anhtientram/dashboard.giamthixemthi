@@ -302,13 +302,15 @@ export function createEmptySmartExam(appMeta = {}, template = null) {
     confirmedAt: null,
     matrixData: null,
     manualMatchOverrides: {},
+    leaveData: null,
+    leaveMatchOverrides: {},
     filterConfig: {
       proctorsPerRoom: 2,
-      reserveCount: 2,
+      reserveCount: 0,
       extraCount: 0,
       minTgPeriods: 3,
       maxTgPeriods: 5,
-      customRuleNote: 'Nhóm 1 (VP+NV) và Nhóm 2 (Biên chế) luôn đủ ĐK; Nhóm 3 (Thỉnh giảng) yêu cầu 3–5 tiết dạy trong ca.',
+      customRuleNote: 'Chỉ lấy đủ GT cho số phòng theo quy định (dự phòng = 0); Nhóm 1 (VP+NV) → Nhóm 2 (Biên chế) → Nhóm 3 (Thỉnh giảng 3–5 tiết); tự động loại GV nghỉ coi thi.',
     },
     filterResult: null,
     assignment: null,
@@ -342,6 +344,8 @@ export function loadSmartExam(appMeta = {}) {
           plans: Array.isArray(parsed.plans) ? parsed.plans : [],
           adjustments: Array.isArray(parsed.adjustments) ? parsed.adjustments : [],
           manualMatchOverrides: parsed.manualMatchOverrides || {},
+          leaveData: parsed.leaveData || null,
+          leaveMatchOverrides: parsed.leaveMatchOverrides || {},
         };
       }
     }

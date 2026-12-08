@@ -14,8 +14,10 @@ import {
   auditSmartAssignment,
   compareAssignmentPlans,
   createCustomMatrixData,
+  exportLeaveTemplateXlsx,
   exportMasterRosterXlsx,
   exportMatrixTemplateXlsx,
+  importLeaveScheduleXlsx,
   importMasterRosterXlsx,
   importShiftMatrixXlsx,
   matchMatrixToMaster,
@@ -1266,6 +1268,9 @@ export function createSmartController(bridge) {
     const matchRes = smartExam.matrixData
       ? matchMatrixToMaster(smartExam.matrixData, masterDb.teachers, smartExam.manualMatchOverrides)
       : null;
+    const leaveMatchRes = smartExam.leaveData
+      ? matchMatrixToMaster(smartExam.leaveData, masterDb.teachers, smartExam.leaveMatchOverrides || {})
+      : null;
     const fRes = smartExam.filterResult;
     const confirmedShifts = smartExam.shifts.filter((s) => s.confirmed);
     if (!activeFilterShiftId || !confirmedShifts.some((s) => s.id === activeFilterShiftId)) {
@@ -1333,6 +1338,37 @@ export function createSmartController(bridge) {
       <div class="card">
         <div class="card-header">
           <div>
+            <h2 class="card-title">🚫 Đối chiếu Danh sách Giáo viên nghỉ coi thi (Không phân công)</h2>
+            <p class="card-desc">Upload file mẫu DS GV nghỉ coi thi (dấu <code>x</code> ở ca nghỉ). Hệ thống tự động loại khỏi nguồn lọc của ca tương ứng trước khi xếp phòng.</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-sm btn-outline" id="s4-leave-dl-tpl">⬇ Tải file mẫu GV nghỉ</button>
+            ${
+              smartExam.leaveData
+                ? `<button class="btn btn-sm btn-ghost-danger" id="s4-leave-clear" ${canEdit ? '' : 'disabled'}>✕ Xoá DS nghỉ</button>`
+                : ''
+            }
+          </div>
+        </div>
+
+        <div class="dropzone" id="s4-leave-dropzone">
+          <div class="dropzone-title">📥 Upload file Excel <code>Danh_Sach_GV_Nghi_Coi_Thi.xlsx</code> hoặc CSV</div>
+          <div class="dropzone-sub">
+            ${
+              smartExam.leaveData
+                ? `Đang nạp: <strong>${esc(smartExam.leaveData.name)}</strong> · ${smartExam.leaveData.rows.length} GV · ${smartExam.leaveData.columns.length} cột ca (${leaveMatchRes?.stats.matchedCount || 0}/${smartExam.leaveData.rows.length} khớp CSDL gốc)`
+                : 'Chưa nạp danh sách GV nghỉ coi thi (tuỳ chọn — bỏ qua nếu toàn trường đều sẵn sàng trực).'
+            }
+          </div>
+          <input type="file" id="s4-leave-file" accept=".xlsx,.csv,.tsv" hidden />
+        </div>
+
+        ${smartExam.leaveData && leaveMatchRes ? renderLeaveReviewHtml(smartExam.leaveData, leaveMatchRes, canEdit) : ''}
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
             <h2 class="card-title">Cấu hình Nhu cầu Giám thị &amp; Chạy Bộ lọc 3 Nhóm</h2>
             <p class="card-desc"><code>Tổng giám thị cần = Số phòng × Số GT/phòng + Số GT dự phòng + Bổ sung</code> · Quy tắc TG: <strong>${fc.minTgPeriods} ≤ số tiết ≤ ${fc.maxTgPeriods}</strong></p>
           </div>
@@ -1340,7 +1376,7 @@ export function createSmartController(bridge) {
         </div>
         <div class="form-grid">
           <div class="field"><label>Số Giám thị / phòng</label><input type="number" min="1" max="4" id="s4-cfg-ppr" value="${fc.proctorsPerRoom}" ${canEdit ? '' : 'disabled'} /></div>
-          <div class="field"><label>Số Giám thị dự phòng / ca</label><input type="number" min="0" max="20" id="s4-cfg-res" value="${fc.reserveCount}" ${canEdit ? '' : 'disabled'} /></div>
+          <div class="field"><label>Số GT dự phòng / ca (0 = lấy đủ theo phòng, không dư)</label><input type="number" min="0" max="20" id="s4-cfg-res" value="${fc.reserveCount}" ${canEdit ? '' : 'disabled'} /></div>
           <div class="field"><label>Số Giám thị bổ sung / ca</label><input type="number" min="0" max="20" id="s4-cfg-ext" value="${fc.extraCount}" ${canEdit ? '' : 'disabled'} /></div>
           <div class="field"><label>Số tiết TG tối thiểu (mặc định 3)</label><input type="number" min="1" max="10" id="s4-cfg-minp" value="${fc.minTgPeriods}" ${canEdit ? '' : 'disabled'} /></div>
           <div class="field"><label>Số tiết TG tối đa (mặc định 5)</label><input type="number" min="1" max="10" id="s4-cfg-maxp" value="${fc.maxTgPeriods}" ${canEdit ? '' : 'disabled'} /></div>
@@ -1495,12 +1531,85 @@ export function createSmartController(bridge) {
     bindCfg('s4-cfg-maxp', 'maxTgPeriods');
     bindCfg('s4-cfg-note', 'customRuleNote', false);
 
+    // Leave schedule handlers
+    const lvDz = document.getElementById('s4-leave-dropzone');
+    const lvFi = document.getElementById('s4-leave-file');
+    lvDz.onclick = () => {
+      if (!requirePerm('run_filter')) return;
+      lvFi.click();
+    };
+    lvDz.ondragover = (e) => {
+      e.preventDefault();
+      lvDz.classList.add('dragover');
+    };
+    lvDz.ondragleave = () => lvDz.classList.remove('dragover');
+    lvDz.ondrop = (e) => {
+      e.preventDefault();
+      lvDz.classList.remove('dragover');
+      if (e.dataTransfer.files[0]) handleLeaveFileUpload(e.dataTransfer.files[0]);
+    };
+    lvFi.onchange = () => {
+      if (lvFi.files[0]) handleLeaveFileUpload(lvFi.files[0]);
+      lvFi.value = '';
+    };
+
+    document.getElementById('s4-leave-dl-tpl').onclick = async () => {
+      const bytes = await exportLeaveTemplateXlsx();
+      downloadBlob(bytes, 'Mau_Danh_Sach_GV_Nghi_Coi_Thi.xlsx');
+      toast('Đã tải file Excel mẫu Danh sách GV nghỉ coi thi.');
+    };
+
+    const lvClear = document.getElementById('s4-leave-clear');
+    if (lvClear) {
+      lvClear.onclick = () => {
+        if (!requirePerm('run_filter')) return;
+        smartExam.leaveData = null;
+        smartExam.leaveMatchOverrides = {};
+        logAndSave('Xoá DS giáo viên nghỉ coi thi', smartExam.examInfo.examName);
+        render();
+        toast('Đã xoá danh sách GV nghỉ coi thi.');
+      };
+    }
+
+    main.querySelectorAll('.lv-manual-map').forEach((sel) => {
+      sel.onchange = () => {
+        if (!requirePerm('run_filter')) return;
+        if (!smartExam.leaveMatchOverrides) smartExam.leaveMatchOverrides = {};
+        if (sel.value) smartExam.leaveMatchOverrides[sel.dataset.ridx] = sel.value;
+        else delete smartExam.leaveMatchOverrides[sel.dataset.ridx];
+        render();
+      };
+    });
+
+    main.querySelectorAll('.lv-cell-toggle').forEach((chk) => {
+      chk.onchange = () => {
+        if (!requirePerm('run_filter')) return;
+        const r = smartExam.leaveData?.rows?.[Number(chk.dataset.ridx)];
+        if (!r) return;
+        if (chk.checked) r.leaveByCol[chk.dataset.ckey] = true;
+        else delete r.leaveByCol[chk.dataset.ckey];
+        saveSmartExam(smartExam);
+        if (bridge.onSmartStateMutated) bridge.onSmartStateMutated();
+      };
+    });
+
     document.getElementById('s4-run-filter').onclick = () => {
       if (!requirePerm('run_filter')) return;
       const mRes = smartExam.matrixData
         ? matchMatrixToMaster(smartExam.matrixData, masterDb.teachers, smartExam.manualMatchOverrides)
         : null;
-      smartExam.filterResult = runSmartFilter(smartExam.shifts, masterDb.teachers, smartExam.matrixData, mRes, smartExam.filterConfig);
+      const lvRes = smartExam.leaveData
+        ? matchMatrixToMaster(smartExam.leaveData, masterDb.teachers, smartExam.leaveMatchOverrides || {})
+        : null;
+      smartExam.filterResult = runSmartFilter(
+        smartExam.shifts,
+        masterDb.teachers,
+        smartExam.matrixData,
+        mRes,
+        smartExam.filterConfig,
+        smartExam.leaveData,
+        lvRes
+      );
       logAndSave('Chạy Lọc Giám thị Thông minh', `${smartExam.filterResult.shiftCount} ca · thiếu ${smartExam.filterResult.totalShortage}`);
       render();
       if (smartExam.filterResult.totalShortage > 0) {
@@ -1558,6 +1667,99 @@ export function createSmartController(bridge) {
       console.error(err);
       toast(err.message || 'Lỗi khi đọc file Ma trận ca gác thi.', 'err');
     }
+  }
+
+  async function handleLeaveFileUpload(file) {
+    if (!requirePerm('run_filter')) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const lv = await importLeaveScheduleXlsx(buf, file.name);
+      smartExam.leaveData = lv;
+      smartExam.leaveMatchOverrides = {};
+      const mRes = matchMatrixToMaster(lv, masterDb.teachers, {});
+      logAndSave(
+        'Nhập DS GV nghỉ coi thi',
+        `File ${file.name}: ${lv.rows.length} GV × ${lv.columns.length} ca · Khớp ${mRes.stats.matchedCount}/${lv.rows.length}`
+      );
+      render();
+      if (mRes.stats.unmatchedCount > 0 || mRes.stats.ambiguousCount > 0) {
+        toast(`Đã nạp DS nghỉ (${lv.rows.length} GV). Có ${mRes.stats.unmatchedCount + mRes.stats.ambiguousCount} dòng cần kiểm tra khớp tên.`, 'warn');
+      } else {
+        toast(`Đã nạp & đối chiếu khớp 100% (${mRes.stats.matchedCount}/${lv.rows.length} GV nghỉ coi thi)! Bấm "Chạy Lọc" để áp dụng.`, 'ok');
+      }
+    } catch (err) {
+      console.error(err);
+      toast(err.message || 'Lỗi khi đọc file Danh sách GV nghỉ coi thi.', 'err');
+    }
+  }
+
+  function renderLeaveReviewHtml(leaveData, leaveMatchRes, canEdit) {
+    const unresolved = [
+      ...leaveMatchRes.ambiguous.map((a) => ({ row: a.matrixRow, msg: a.reason, options: a.candidates })),
+      ...leaveMatchRes.unmatched.map((u) => ({ row: u.matrixRow, msg: u.reason, options: masterDb.teachers })),
+    ];
+    return `
+      <div style="margin-top:10px">
+        ${
+          unresolved.length === 0
+            ? `<div class="alert-box ok">✅ Đã đối chiếu khớp <strong>${leaveMatchRes.stats.matchedCount}/${leaveMatchRes.stats.totalMatrixRows}</strong> giáo viên nghỉ với CSDL gốc!</div>`
+            : `<div class="alert-box warn">⚠️ Có <strong>${unresolved.length}</strong> GV trong DS nghỉ chưa khớp — vui lòng chọn thủ công:
+                <div class="table-wrap" style="margin-top:6px;max-height:160px">
+                  <table class="data-table">
+                    <thead><tr><th>Tên trong DS nghỉ</th><th>Môn</th><th>Chọn khớp GV gốc</th></tr></thead>
+                    <tbody>
+                      ${unresolved
+                        .map(
+                          (it) => `<tr>
+                            <td><strong>${esc(it.row.fullName)}</strong></td>
+                            <td>${esc(it.row.subject)}</td>
+                            <td>
+                              <select class="lv-manual-map" data-ridx="${it.row.rowIdx}" ${canEdit ? '' : 'disabled'}>
+                                <option value="">-- Không khớp / Bỏ qua --</option>
+                                ${it.options.map((t) => `<option value="${t.id}" ${(smartExam.leaveMatchOverrides || {})[it.row.rowIdx] === t.id ? 'selected' : ''}>${esc(t.code)} - ${esc(formatFullName(t.ho, t.ten))} (${esc(t.subject)})</option>`).join('')}
+                              </select>
+                            </td>
+                          </tr>`
+                        )
+                        .join('')}
+                    </tbody>
+                  </table>
+                </div>
+              </div>`
+        }
+        <details style="margin-top:8px" open>
+          <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:#475569">📋 Xem / Chỉnh dấu nghỉ ("x") theo từng ca (${leaveData.rows.length} GV)</summary>
+          <div class="table-wrap" style="margin-top:6px;max-height:240px">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>STT</th><th>Họ và tên</th><th>Môn</th>
+                  ${leaveData.columns.map((c) => `<th class="c" style="font-size:11px;min-width:68px">${esc(c.weekday)}<br/>${c.date ? `${esc(c.date)}<br/>` : ''}<strong>${esc(c.periodOfDay)}</strong></th>`).join('')}
+                </tr>
+              </thead>
+              <tbody>
+                ${leaveData.rows
+                  .map(
+                    (r, i) => `<tr>
+                      <td class="c">${i + 1}</td>
+                      <td><strong>${esc(r.fullName)}</strong></td>
+                      <td class="c">${esc(r.subject)}</td>
+                      ${leaveData.columns
+                        .map(
+                          (c) => `<td class="c">
+                            <input type="checkbox" class="lv-cell-toggle" data-ridx="${r.rowIdx}" data-ckey="${esc(c.colKey)}" ${r.leaveByCol?.[c.colKey] ? 'checked' : ''} ${canEdit ? '' : 'disabled'} />
+                          </td>`
+                        )
+                        .join('')}
+                    </tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+    `;
   }
 
   function renderUnmatchedResolutionHtml(matchRes, canEdit) {
@@ -1671,7 +1873,7 @@ export function createSmartController(bridge) {
           <div class="kpi-card ${fs.shortage > 0 ? 'err' : 'ok'}"><div class="kpi-label">Đủ ĐK coi phòng</div><div class="kpi-val">${fs.eligibleForRooms.length}</div><div class="kpi-sub">${fs.shortage > 0 ? `THIẾU ${fs.shortage} GT!` : `Dư ${fs.surplus} GT`}</div></div>
           <div class="kpi-card"><div class="kpi-label">Nhóm 1 (VP+NV)</div><div class="kpi-val">${fs.group1.length}</div></div>
           <div class="kpi-card"><div class="kpi-label">Nhóm 2 (Biên chế)</div><div class="kpi-val">${fs.group2.length}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Nhóm 3 (TG 3–5 tiết)</div><div class="kpi-val">${fs.group3.length}</div><div class="kpi-sub">Loại: ${fs.ineligible.length} TG</div></div>
+          <div class="kpi-card"><div class="kpi-label">Nhóm 3 (TG 3–5 tiết)</div><div class="kpi-val">${fs.group3.length}</div><div class="kpi-sub">Loại: ${fs.ineligible.length} (Nghỉ: ${fs.onLeaveCount || 0})</div></div>
         </div>
 
         ${

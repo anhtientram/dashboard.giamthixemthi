@@ -17,7 +17,7 @@ import {
   splitVietnameseName,
   stripAccentsUpper,
 } from './subjects.js';
-import { colIndexToLetters, readXlsx, writeStyledXlsx } from './zip-xlsx.js';
+import { buildMergedAccessor, colIndexToLetters, readXlsx, writeStyledXlsx } from './zip-xlsx.js';
 
 // ============================================================================
 // CSV HELPER (RFC-like quote support)
@@ -721,7 +721,301 @@ export async function exportMatrixTemplateXlsx(matrixData) {
 }
 
 // ============================================================================
-// 3. TEACHER MATCHING BETWEEN MASTER ROSTER & MATRIX
+// 2B. TEACHER LEAVE ROSTER (NGHỈ COI THI) IMPORTER, TEMPLATE & MATCHER
+// ============================================================================
+function normalizeDateToken(raw) {
+  const s = String(raw || '').trim();
+  const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (iso) {
+    return `${String(parseInt(iso[3], 10)).padStart(2, '0')}/${String(parseInt(iso[2], 10)).padStart(2, '0')}/${iso[1]}`;
+  }
+  const m = s.match(/^(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?$/);
+  if (!m) return '';
+  const d = String(parseInt(m[1], 10)).padStart(2, '0');
+  const mo = String(parseInt(m[2], 10)).padStart(2, '0');
+  const yr = m[3] ? (m[3].length === 2 ? `20${m[3]}` : m[3]) : '';
+  return yr ? `${d}/${mo}/${yr}` : `${d}/${mo}`;
+}
+
+function parseLeaveHeaderCell(topText, subText = '') {
+  const combined = `${topText || ''} ${subText || ''}`.normalize('NFC').replace(/\s+/g, ' ').trim();
+  if (!combined) return null;
+  const dateM = combined.match(/(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)/);
+  const date = dateM ? normalizeDateToken(dateM[1]) : '';
+  const parsed = parseShiftColumnLabel(combined);
+  if (!parsed) return null;
+  const colKey = date ? `${date}|${parsed.periodOfDay}` : parsed.key;
+  const label = date ? `${parsed.weekday} (${date}) - ${parsed.periodOfDay}` : `${parsed.weekday} - ${parsed.periodOfDay}`;
+  return {
+    colKey,
+    key: parsed.key,
+    date,
+    weekday: parsed.weekday,
+    periodOfDay: parsed.periodOfDay,
+    label,
+  };
+}
+
+export function parseLeaveScheduleFromSheet(sheet) {
+  const acc = buildMergedAccessor(sheet);
+  let headerRow = -1;
+  let colHo = -1;
+  let colTen = -1;
+  let colFull = -1;
+  let colSubj = -1;
+  let startShiftCol = -1;
+
+  for (let r = 1; r <= Math.min(20, sheet.maxRow); r++) {
+    let cHo = -1;
+    let cTen = -1;
+    let cFull = -1;
+    let cSubj = -1;
+    let firstShiftCol = -1;
+    for (let c = 1; c <= Math.min(40, sheet.maxCol); c++) {
+      const up = stripAccentsUpper(acc.getMerged(r, c));
+      if (!up) continue;
+      if (up === 'HỌ' || up === 'HO' || up.includes('HỌ ĐỆM') || up.includes('HO DEM')) cHo = c;
+      else if (up === 'TÊN' || up === 'TEN') cTen = c;
+      else if (up.includes('HỌ VÀ TÊN') || up.includes('HO VA TEN') || up.includes('HỌ TÊN') || up.includes('HO TEN')) cFull = c;
+      else if (up === 'MÔN' || up === 'MON' || up.includes('MÔN DẠY') || up.includes('MON DAY')) cSubj = c;
+      else if (firstShiftCol < 0 && (up.includes('THỨ') || up.includes('THU') || up.includes('CHỦ NHẬT') || up.includes('CHU NHAT') || /\bT[2-7]\b/.test(up) || /\bCN\b/.test(up))) {
+        firstShiftCol = c;
+      }
+    }
+    if ((cFull >= 0 || (cHo >= 0 && cTen >= 0)) && firstShiftCol >= 0) {
+      headerRow = r;
+      colHo = cHo;
+      colTen = cTen;
+      colFull = cFull;
+      colSubj = cSubj;
+      startShiftCol = firstShiftCol;
+      break;
+    }
+  }
+
+  if (headerRow < 0) return null;
+
+  // Detect whether sub-header row holds Sáng/Chiều/Tối under merged weekday+date cells
+  let hasSubHeader = false;
+  if (headerRow + 1 <= sheet.maxRow) {
+    for (let c = startShiftCol; c <= sheet.maxCol; c++) {
+      const subUp = stripAccentsUpper(acc.getRaw(headerRow + 1, c));
+      if (subUp === 'SÁNG' || subUp === 'SANG' || subUp === 'CHIỀU' || subUp === 'CHIEU' || subUp === 'TỐI' || subUp === 'TOI') {
+        hasSubHeader = true;
+        break;
+      }
+    }
+  }
+
+  const leaveCols = [];
+  for (let c = startShiftCol; c <= sheet.maxCol; c++) {
+    const topTxt = String(acc.getMerged(headerRow, c) || '').trim();
+    const subTxt = hasSubHeader ? String(acc.getRaw(headerRow + 1, c) || '').trim() : '';
+    const info = parseLeaveHeaderCell(topTxt, subTxt);
+    if (info) {
+      leaveCols.push({ ...info, colIdx: c });
+    }
+  }
+
+  if (leaveCols.length === 0) return null;
+
+  const dataStartRow = hasSubHeader ? headerRow + 2 : headerRow + 1;
+  const rows = [];
+  for (let r = dataStartRow; r <= sheet.maxRow; r++) {
+    let ho = '';
+    let ten = '';
+    if (colHo >= 0 && colTen >= 0) {
+      ho = String(acc.getRaw(r, colHo) || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+      ten = String(acc.getRaw(r, colTen) || '').normalize('NFC').replace(/\s+/g, ' ').trim().toUpperCase();
+    } else if (colFull >= 0) {
+      const sp = splitVietnameseName(acc.getRaw(r, colFull));
+      ho = sp.ho;
+      ten = sp.ten;
+    }
+    const fullName = formatFullName(ho, ten);
+    if (!fullName) continue;
+    const upCheck = stripAccentsUpper(fullName);
+    if (upCheck.includes('TỔNG CỘNG') || upCheck.includes('TONG CONG') || upCheck.includes('LƯU Ý') || upCheck.includes('LUU Y')) break;
+
+    const subject = colSubj >= 0 ? cleanSubjectLabel(acc.getRaw(r, colSubj)) : '';
+    const leaveByCol = {};
+    leaveCols.forEach((lc) => {
+      const valUp = stripAccentsUpper(acc.getRaw(r, lc.colIdx));
+      if (valUp === 'X' || valUp === '1' || valUp === 'NGHỈ' || valUp === 'NGHI' || valUp === 'CÓ' || valUp === 'CO') {
+        leaveByCol[lc.colKey] = true;
+      }
+    });
+
+    rows.push({
+      rowIdx: rows.length,
+      stt: rows.length + 1,
+      ho,
+      ten,
+      fullName,
+      subject,
+      leaveByCol,
+    });
+  }
+
+  return {
+    columns: leaveCols.map(({ colKey, key, date, weekday, periodOfDay, label }) => ({
+      colKey,
+      key,
+      date,
+      weekday,
+      periodOfDay,
+      label,
+    })),
+    rows,
+  };
+}
+
+export async function importLeaveScheduleXlsx(arrayBuffer, filename = '') {
+  const lower = filename.toLowerCase();
+  let parsed = null;
+  let sheetName = 'Sheet1';
+
+  if (lower.endsWith('.csv') || lower.endsWith('.tsv') || lower.endsWith('.txt')) {
+    const text = new TextDecoder('utf-8').decode(arrayBuffer);
+    const rows2D = parseCsv2D(text);
+    // Construct lightweight merged-accessor compatible object
+    const rowsMap = new Map();
+    let maxCol = 0;
+    rows2D.forEach((arr, rIdx) => {
+      const rm = new Map();
+      arr.forEach((val, cIdx) => rm.set(cIdx + 1, val));
+      rowsMap.set(rIdx + 1, rm);
+      maxCol = Math.max(maxCol, arr.length);
+    });
+    parsed = parseLeaveScheduleFromSheet({ maxRow: rows2D.length, maxCol, rowsMap, merges: [] });
+  } else {
+    const wb = await readXlsx(arrayBuffer);
+    for (const sh of wb.sheets) {
+      const res = parseLeaveScheduleFromSheet(sh);
+      if (res) {
+        parsed = res;
+        sheetName = sh.name;
+        break;
+      }
+    }
+  }
+
+  if (!parsed) {
+    throw new Error(
+      'Không nhận diện được cấu trúc Danh sách GV nghỉ coi thi (cần cột Họ/Tên + các cột Thứ/Ngày & Sáng/Chiều có đánh dấu "x").'
+    );
+  }
+
+  return {
+    id: nextId('lv'),
+    name: `${sheetName} (${filename})`,
+    filename,
+    sheetName,
+    columns: parsed.columns,
+    rows: parsed.rows,
+    importedAt: new Date().toISOString(),
+  };
+}
+
+export async function exportLeaveTemplateXlsx() {
+  const days = [
+    'Thứ Hai (14/12/2026)',
+    'Thứ Ba (15/12/2026)',
+    'Thứ Tư (16/12/2026)',
+    'Thứ Năm (17/12/2026)',
+    'Thứ Sáu (18/12/2026)',
+    'Thứ Bảy (19/12/2026)',
+  ];
+  const r3Cells = {
+    1: { v: 'STT', s: 'th' },
+    2: { v: 'Họ', s: 'th' },
+    3: { v: 'Tên', s: 'th' },
+    4: { v: 'Môn', s: 'th' },
+  };
+  const r4Cells = {};
+  const merges = ['A3:A4', 'B3:B4', 'C3:C4', 'D3:D4'];
+  days.forEach((d, idx) => {
+    const c1 = 5 + idx * 2;
+    const c2 = c1 + 1;
+    r3Cells[c1] = { v: d, s: 'th' };
+    r4Cells[c1] = { v: 'Sáng', s: 'th' };
+    r4Cells[c2] = { v: 'Chiều', s: 'th' };
+    merges.push(`${colIndexToLetters(c1)}3:${colIndexToLetters(c2)}3`);
+  });
+
+  const sampleRows = [
+    [1, 'Nguyễn Văn', 'AN', 'Toán', 'x', 'x', '', '', '', '', '', '', '', '', '', ''],
+    [2, 'Trần Thị', 'BÌNH', 'Ngữ văn', '', 'x', '', '', 'x', '', '', '', '', '', '', ''],
+    [3, 'Lê Minh', 'CƯỜNG', 'Vật lí', '', '', '', '', '', '', '', '', '', '', '', ''],
+  ];
+
+  const rows = [
+    { height: 24, cells: { 2: { v: 'DANH SÁCH GIÁO VIÊN NGHỈ COI THI (MẪU NHẬP LIỆU)', s: 'title' } } },
+    { height: 18, cells: { 2: { v: '("x", giáo viên sẽ nghỉ không gác ca thi đó)', s: 'note' } } },
+    { height: 22, cells: r3Cells },
+    { height: 20, cells: r4Cells },
+    ...sampleRows.map((arr) => {
+      const cells = {};
+      arr.forEach((v, idx) => {
+        cells[idx + 1] = { v, s: idx === 1 || idx === 2 ? 'tdLeft' : 'tdCenter' };
+      });
+      return { height: 21, cells };
+    }),
+  ];
+
+  return writeStyledXlsx({
+    sheets: [
+      {
+        name: 'DS_GV_Nghi_Coi_Thi',
+        cols: [
+          { width: 6 },
+          { width: 22 },
+          { width: 12 },
+          { width: 14 },
+          ...Array.from({ length: 12 }, () => ({ width: 10 })),
+        ],
+        rows,
+        merges,
+        pageSetup: { orientation: 'landscape' },
+        printTitles: '$1:$4',
+      },
+    ],
+  });
+}
+
+function datesMatch(d1, d2) {
+  if (!d1 || !d2) return false;
+  if (d1 === d2) return true;
+  // Allow DD/MM to match DD/MM/YYYY when either side omits the year
+  const p1 = d1.split('/').slice(0, 2).join('/');
+  const p2 = d2.split('/').slice(0, 2).join('/');
+  return Boolean(p1 && p1 === p2 && (d1.split('/').length < 3 || d2.split('/').length < 3));
+}
+
+export function isTeacherOnLeaveForShift(teacherId, shift, leaveData = null, leaveMatchResult = null) {
+  if (!leaveData || !leaveMatchResult || !teacherId || !shift) return { onLeave: false };
+  const hit = leaveMatchResult.byMasterId?.get(teacherId);
+  if (!hit) return { onLeave: false };
+  const leaveMap = hit.matrixRow?.leaveByCol || {};
+  const shiftDate = normalizeDateToken(shift.date);
+  const shiftPeriod = normalizePeriodOfDay(shift.periodOfDay);
+  const shiftKey = canonicalShiftKey(shift.weekday, shiftPeriod);
+
+  for (const col of leaveData.columns || []) {
+    if (!leaveMap[col.colKey]) continue;
+    if (shiftDate && col.date) {
+      if (datesMatch(col.date, shiftDate) && col.periodOfDay === shiftPeriod) {
+        return { onLeave: true, col };
+      }
+    } else if (col.key === shiftKey) {
+      return { onLeave: true, col };
+    }
+  }
+  return { onLeave: false };
+}
+
+// ============================================================================
+// 3. TEACHER MATCHING BETWEEN MASTER ROSTER & MATRIX / LEAVE LIST
 // ============================================================================
 export function matchMatrixToMaster(matrixData, masterTeachers = [], manualOverrides = {}) {
   const rows = matrixData?.rows || [];
@@ -814,7 +1108,15 @@ export const PRIORITY_TIER = {
   TG: { code: 3, key: 'TG', label: 'Nhóm 3: Thỉnh giảng (3–5 tiết)' },
 };
 
-export function runSmartFilter(shifts = [], masterTeachers = [], matrixData = null, matchResult = null, filterConfig = {}) {
+export function runSmartFilter(
+  shifts = [],
+  masterTeachers = [],
+  matrixData = null,
+  matchResult = null,
+  filterConfig = {},
+  leaveData = null,
+  leaveMatchResult = null
+) {
   const proctorsPerRoom = Math.max(1, Number(filterConfig.proctorsPerRoom) || 2);
   const reserveCount = Math.max(0, Number(filterConfig.reserveCount) || 0);
   const extraCount = Math.max(0, Number(filterConfig.extraCount) || 0);
@@ -823,6 +1125,7 @@ export function runSmartFilter(shifts = [], masterTeachers = [], matrixData = nu
 
   const confirmedShifts = shifts.filter((s) => s.confirmed);
   const match = matchResult || matchMatrixToMaster(matrixData, masterTeachers);
+  const leaveMatch = leaveMatchResult || (leaveData ? matchMatrixToMaster(leaveData, masterTeachers) : null);
   const matrixColSet = new Set((matrixData?.columns || []).map((c) => c.key));
 
   const perShift = {};
@@ -842,8 +1145,32 @@ export function runSmartFilter(shifts = [], masterTeachers = [], matrixData = nu
     const eligibleAll = [];
     const eligibleForRooms = []; // excludes VP / GS default roles
     const ineligible = [];
+    let onLeaveCount = 0;
 
     masterTeachers.forEach((t) => {
+      // Priority 0: Exclude teachers registered on leave (Nghỉ coi thi) for this shift
+      const leaveCheck = isTeacherOnLeaveForShift(t.id, sess, leaveData, leaveMatch);
+      if (leaveCheck.onLeave) {
+        onLeaveCount++;
+        const tierCode =
+          t.role === 'VP' || t.category === 'Nhân viên'
+            ? PRIORITY_TIER.VP_NV.code
+            : t.category === 'Biên chế'
+            ? PRIORITY_TIER.BC.code
+            : PRIORITY_TIER.TG.code;
+        ineligible.push({
+          teacherId: t.id,
+          code: t.code,
+          teacher: t,
+          tier: tierCode,
+          tierKey: t.role === 'VP' || t.category === 'Nhân viên' ? 'VP_NV' : t.category === 'Biên chế' ? 'BC' : 'TG',
+          onLeave: true,
+          periods: null,
+          reason: `Nghỉ coi thi ca ${leaveCheck.col?.label || shiftKey} (theo DS GV nghỉ)`,
+        });
+        return;
+      }
+
       const isTier1 = t.role === 'VP' || t.category === 'Nhân viên';
       if (isTier1) {
         const entry = {
@@ -986,6 +1313,7 @@ export function runSmartFilter(shifts = [], masterTeachers = [], matrixData = nu
       eligibleAll,
       eligibleForRooms,
       ineligible,
+      onLeaveCount,
       eligibleIds: eligibleAll.map((e) => e.teacherId),
       eligibleRoomIds: eligibleForRooms.map((e) => e.teacherId),
       shortage,

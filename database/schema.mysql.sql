@@ -66,6 +66,8 @@ CREATE TABLE IF NOT EXISTS exams (
   filter_config_json LONGTEXT NOT NULL,
   matrix_data_json LONGTEXT NULL,
   manual_match_overrides_json LONGTEXT NOT NULL,
+  leave_data_json LONGTEXT NULL,
+  leave_match_overrides_json LONGTEXT NOT NULL,
   filter_result_json LONGTEXT NULL,
   assignment_seed INT NULL,
   assignment_generated_at VARCHAR(40) NULL,
