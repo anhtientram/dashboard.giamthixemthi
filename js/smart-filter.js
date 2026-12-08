@@ -1344,6 +1344,15 @@ function createRng(seed) {
   };
 }
 
+function getSessionGroupMeta(sess) {
+  const normDate = normalizeDateToken(sess?.date);
+  const normWd = normalizeWeekdayToken(sess?.weekday);
+  const normPeriod = normalizePeriodOfDay(sess?.periodOfDay);
+  const key = `${normDate || weekdayShortCode(normWd) || sess?.id || ''}|${normPeriod}`;
+  const label = `${normWd || ''}${normDate ? ` (${normDate})` : ''} - ${normPeriod}`.trim();
+  return { key, label };
+}
+
 export function proposeSmartAssignment(shifts = [], filterResult = null, masterTeachers = [], filterConfig = {}, seed = 1001) {
   if (!filterResult || !filterResult.perShift) {
     throw new Error('Cần chạy Lọc Giám thị Thông minh trước khi đề xuất phân công.');
@@ -1353,145 +1362,205 @@ export function proposeSmartAssignment(shifts = [], filterResult = null, masterT
   const reserveCount = Math.max(0, Number(filterConfig.reserveCount) || 0);
   const confirmedShifts = shifts.filter((s) => s.confirmed && filterResult.perShift[s.id]);
 
-  // Global cross-shift tracking for balanced duty, zero room repeat & zero pair repeat
-  const totalAssignedByTeacher = new Map(masterTeachers.map((t) => [t.id, 0]));
+  // Group shifts by Exam Session ("Buổi thi": same Date/Weekday + Sáng/Chiều/Tối).
+  // Mandatory business rule: any proctor chosen for a session MUST proctor ALL subjects in that session,
+  // and priority strictly favors Nhóm 1 (VP+NV) -> Nhóm 2 (Biên chế) -> Nhóm 3 (Thỉnh giảng).
+  const sessionGroups = [];
+  const groupByKey = new Map();
+  confirmedShifts.forEach((sess) => {
+    const meta = getSessionGroupMeta(sess);
+    if (!groupByKey.has(meta.key)) {
+      const grp = { key: meta.key, label: meta.label, shifts: [] };
+      groupByKey.set(meta.key, grp);
+      sessionGroups.push(grp);
+    }
+    groupByKey.get(meta.key).shifts.push(sess);
+  });
+
+  // Track workload per SESSION (buổi thi), plus room visits & pair visits across all shifts
+  const sessionsAssignedByTeacher = new Map(masterTeachers.map((t) => [t.id, 0]));
   const roomVisitsByTeacher = new Set(); // `${tId}|${roomName}`
   const pairVisits = new Set(); // `${minId}|${maxId}`
   const pairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
 
+  const isAllowedRoom = (teacher, roomName) => {
+    if (!teacher.healthLimited) return true;
+    if (!Array.isArray(teacher.allowedRoomNames) || teacher.allowedRoomNames.length === 0) return true;
+    return matchesRoomQuery(roomName, teacher.allowedRoomNames.join(','));
+  };
+
   const assignmentShifts = {};
 
-  confirmedShifts.forEach((sess) => {
-    const fShift = filterResult.perShift[sess.id];
-    const roomList = fShift.roomList || [];
-    const examSubjKeys = new Set(parseExamSubjects(sess.subject));
+  sessionGroups.forEach((grp) => {
+    const grpShifts = grp.shifts;
+    const maxRoomSlots = Math.max(
+      0,
+      ...grpShifts.map((s) => (filterResult.perShift[s.id]?.roomList?.length || 0) * proctorsPerRoom)
+    );
 
-    // Separate VP / GS and room-eligible proctors (preserving tier info)
-    const vpIds = fShift.group1.filter((e) => e.teacher.role === 'VP').map((e) => e.teacherId);
-    const gsIds = [...fShift.group1, ...fShift.group2].filter((e) => e.teacher.role === 'GS').map((e) => e.teacherId);
-
-    const poolEntries = [...fShift.eligibleForRooms].map((e) => ({
-      ...e,
-      jitter: rng() * 0.25,
-    }));
-    const usedInShift = new Set();
-    const roomsAssign = {};
-    roomList.forEach((r) => {
-      roomsAssign[r] = Array(proctorsPerRoom).fill(null);
+    // Intersection of eligible room proctors across ALL subjects in this session
+    const firstF = filterResult.perShift[grpShifts[0].id];
+    const perShiftEligibleMaps = grpShifts.map((s) => {
+      const m = new Map();
+      (filterResult.perShift[s.id]?.eligibleForRooms || []).forEach((e) => m.set(e.teacherId, e));
+      return m;
     });
 
-    const isAllowedRoom = (teacher, roomName) => {
-      if (!teacher.healthLimited) return true;
-      if (!Array.isArray(teacher.allowedRoomNames) || teacher.allowedRoomNames.length === 0) return true;
-      return matchesRoomQuery(roomName, teacher.allowedRoomNames.join(','));
-    };
-
-    // Pass 1: Place weak-health eligible teachers into their preferred rooms FIRST
-    const weakEntries = poolEntries.filter((e) => e.teacher.healthLimited && Array.isArray(e.teacher.allowedRoomNames) && e.teacher.allowedRoomNames.length > 0);
-    weakEntries.sort((a, b) => a.tier - b.tier || (totalAssignedByTeacher.get(a.teacherId) || 0) - (totalAssignedByTeacher.get(b.teacherId) || 0));
-
-    weakEntries.forEach((entry) => {
-      if (usedInShift.has(entry.teacherId)) return;
-      const t = entry.teacher;
-      const tSubj = normalizeSubject(t.subject);
-      let bestRoom = null;
-      let bestSlot = -1;
-      let bestScore = Infinity;
-
-      roomList.forEach((rmName) => {
-        if (!isAllowedRoom(t, rmName)) return;
-        const slots = roomsAssign[rmName];
-        for (let sIdx = 0; sIdx < proctorsPerRoom; sIdx++) {
-          if (slots[sIdx]) continue;
-          let score = 0;
-          if (roomVisitsByTeacher.has(`${t.id}|${rmName}`)) score += 500;
-          if (tSubj && examSubjKeys.has(tSubj)) score += sIdx === 0 ? 120 : 30;
-          score += sIdx * 2 + rng() * 0.1;
-          if (score < bestScore) {
-            bestScore = score;
-            bestRoom = rmName;
-            bestSlot = sIdx;
-          }
-        }
-      });
-
-      if (bestRoom !== null && bestSlot >= 0) {
-        roomsAssign[bestRoom][bestSlot] = entry.teacherId;
-        usedInShift.add(entry.teacherId);
-        totalAssignedByTeacher.set(entry.teacherId, (totalAssignedByTeacher.get(entry.teacherId) || 0) + 1);
-        roomVisitsByTeacher.add(`${entry.teacherId}|${bestRoom}`);
+    const fullSessionCandidates = [];
+    perShiftEligibleMaps[0].forEach((entry, tId) => {
+      if (perShiftEligibleMaps.every((m) => m.has(tId))) {
+        fullSessionCandidates.push({
+          ...entry,
+          jitter: rng() * 0.25,
+        });
       }
     });
 
-    // Pass 2: Fill remaining slots slot-by-slot honoring tier priority, workload balance, subject, room repeat & pair repeat
-    for (let sIdx = 0; sIdx < proctorsPerRoom; sIdx++) {
-      for (const rmName of roomList) {
-        if (roomsAssign[rmName][sIdx]) continue;
-        const partners = roomsAssign[rmName].filter(Boolean);
-        let bestEntry = null;
+    // STRICT PRIORITY ORDER:
+    // 1. Tier (1: VP+NV coi phòng -> 2: Biên chế -> 3: Thỉnh giảng)
+    // 2. Fewer sessions ("buổi") already assigned across earlier days
+    // 3. Deterministic jitter
+    fullSessionCandidates.sort(
+      (a, b) =>
+        a.tier - b.tier ||
+        (sessionsAssignedByTeacher.get(a.teacherId) || 0) - (sessionsAssignedByTeacher.get(b.teacherId) || 0) ||
+        a.jitter - b.jitter
+    );
+
+    // Unified roster locked for the ENTIRE session (buổi thi)
+    const sessionCoreRoster = fullSessionCandidates.slice(0, maxRoomSlots);
+    const sessionCoreIds = new Set(sessionCoreRoster.map((e) => e.teacherId));
+    const sessionReserves = fullSessionCandidates
+      .filter((e) => !sessionCoreIds.has(e.teacherId))
+      .slice(0, reserveCount)
+      .map((e) => e.teacherId);
+
+    const workedInThisSession = new Set();
+
+    grpShifts.forEach((sess) => {
+      const fShift = filterResult.perShift[sess.id];
+      const roomList = fShift.roomList || [];
+      const neededSlots = roomList.length * proctorsPerRoom;
+      const examSubjKeys = new Set(parseExamSubjects(sess.subject));
+
+      const vpIds = fShift.group1.filter((e) => e.teacher.role === 'VP').map((e) => e.teacherId);
+      const gsIds = [...fShift.group1, ...fShift.group2].filter((e) => e.teacher.role === 'GS').map((e) => e.teacherId);
+
+      // Build exact roster for this subject starting from the session's unified core roster
+      const subjectRoster = sessionCoreRoster.slice(0, neededSlots);
+      const rosterIds = new Set(subjectRoster.map((e) => e.teacherId));
+
+      // Fallback only if fullSessionCandidates had fewer people than neededSlots
+      if (subjectRoster.length < neededSlots) {
+        const extras = [...(fShift.eligibleForRooms || [])]
+          .filter((e) => !rosterIds.has(e.teacherId))
+          .map((e) => ({ ...e, jitter: rng() * 0.25 }))
+          .sort(
+            (a, b) =>
+              a.tier - b.tier ||
+              (sessionsAssignedByTeacher.get(a.teacherId) || 0) - (sessionsAssignedByTeacher.get(b.teacherId) || 0) ||
+              a.jitter - b.jitter
+          );
+        for (const ex of extras) {
+          if (subjectRoster.length >= neededSlots) break;
+          subjectRoster.push(ex);
+          rosterIds.add(ex.teacherId);
+        }
+      }
+
+      const roomsAssign = {};
+      roomList.forEach((r) => {
+        roomsAssign[r] = Array(proctorsPerRoom).fill(null);
+      });
+      const placedInShift = new Set();
+
+      const placeEntry = (entry, preferSlotOrder = null) => {
+        if (placedInShift.has(entry.teacherId)) return false;
+        const t = entry.teacher;
+        const tSubj = normalizeSubject(t.subject);
+        const isOwnSubj = Boolean(tSubj && examSubjKeys.has(tSubj));
+        let bestRoom = null;
+        let bestSlot = -1;
         let bestScore = Infinity;
 
-        for (const entry of poolEntries) {
-          if (usedInShift.has(entry.teacherId)) continue;
-          const t = entry.teacher;
-          const tSubj = normalizeSubject(t.subject);
-          let score = 0;
-          // Respect tier priority while still rotating workload fairly
-          const workload = totalAssignedByTeacher.get(t.id) || 0;
-          score += workload * 40;
-          score += (entry.tier - 1) * 18;
-          if (t.healthLimited && !isAllowedRoom(t, rmName)) score += 2000;
-          if (roomVisitsByTeacher.has(`${t.id}|${rmName}`)) score += 450;
-          for (const pId of partners) {
-            if (pairVisits.has(pairKey(t.id, pId))) score += 450;
-          }
-          if (tSubj && examSubjKeys.has(tSubj)) score += sIdx === 0 ? 90 : 25;
-          score += entry.jitter;
+        const slotIndices = preferSlotOrder || Array.from({ length: proctorsPerRoom }, (_, i) => i);
+        for (const sIdx of slotIndices) {
+          for (const rmName of roomList) {
+            const slots = roomsAssign[rmName];
+            if (slots[sIdx]) continue;
+            let score = 0;
+            if (t.healthLimited && !isAllowedRoom(t, rmName)) score += 5000;
+            if (roomVisitsByTeacher.has(`${t.id}|${rmName}`)) score += 450;
+            const partners = slots.filter(Boolean);
+            for (const pId of partners) {
+              if (pairVisits.has(pairKey(t.id, pId))) score += 450;
+              const pObj = masterTeachers.find((x) => x.id === pId);
+              const pSubj = pObj ? normalizeSubject(pObj.subject) : '';
+              if (tSubj && pSubj && tSubj === pSubj) score += 60;
+            }
+            // Prefer GT2 (slot 1) over GT1 (slot 0) for own-subject teachers — NEVER exclude them from the session!
+            if (isOwnSubj) score += sIdx === 0 ? 80 : 5;
+            score += rng() * 0.2;
 
-          if (score < bestScore) {
-            bestScore = score;
-            bestEntry = entry;
-          }
-        }
-
-        if (bestEntry) {
-          roomsAssign[rmName][sIdx] = bestEntry.teacherId;
-          usedInShift.add(bestEntry.teacherId);
-          totalAssignedByTeacher.set(bestEntry.teacherId, (totalAssignedByTeacher.get(bestEntry.teacherId) || 0) + 1);
-          roomVisitsByTeacher.add(`${bestEntry.teacherId}|${rmName}`);
-          for (const pId of partners) {
-            pairVisits.add(pairKey(bestEntry.teacherId, pId));
+            if (score < bestScore) {
+              bestScore = score;
+              bestRoom = rmName;
+              bestSlot = sIdx;
+            }
           }
         }
-      }
-    }
 
-    // Remove trailing nulls per room cleanly (keep slots length = proctorsPerRoom)
-    // Reserves: pick remaining eligible teachers ordered by workload then tier
-    const remainingCandidates = poolEntries
-      .filter((e) => !usedInShift.has(e.teacherId))
-      .sort(
-        (a, b) =>
-          (totalAssignedByTeacher.get(a.teacherId) || 0) - (totalAssignedByTeacher.get(b.teacherId) || 0) ||
-          a.tier - b.tier ||
-          a.jitter - b.jitter
+        if (bestRoom !== null && bestSlot >= 0) {
+          const partners = roomsAssign[bestRoom].filter(Boolean);
+          roomsAssign[bestRoom][bestSlot] = entry.teacherId;
+          placedInShift.add(entry.teacherId);
+          workedInThisSession.add(entry.teacherId);
+          roomVisitsByTeacher.add(`${entry.teacherId}|${bestRoom}`);
+          for (const pId of partners) {
+            pairVisits.add(pairKey(entry.teacherId, pId));
+          }
+          return true;
+        }
+        return false;
+      };
+
+      // Pass 1: Weak-health teachers in subjectRoster into their preferred rooms first
+      const weakEntries = subjectRoster.filter(
+        (e) => e.teacher.healthLimited && Array.isArray(e.teacher.allowedRoomNames) && e.teacher.allowedRoomNames.length > 0
       );
+      weakEntries.forEach((e) => placeEntry(e));
 
-    const reserves = [];
-    for (let i = 0; i < Math.min(reserveCount, remainingCandidates.length); i++) {
-      const rEntry = remainingCandidates[i];
-      reserves.push(rEntry.teacherId);
-      usedInShift.add(rEntry.teacherId);
-      totalAssignedByTeacher.set(rEntry.teacherId, (totalAssignedByTeacher.get(rEntry.teacherId) || 0) + 1);
-    }
+      // Pass 2: Own-subject teachers in subjectRoster placed preferentially as GT2 (slot 1 -> slot 0)
+      const ownSubjEntries = subjectRoster.filter((e) => {
+        if (placedInShift.has(e.teacherId)) return false;
+        const ts = normalizeSubject(e.teacher.subject);
+        return Boolean(ts && examSubjKeys.has(ts));
+      });
+      const gt2FirstOrder = proctorsPerRoom >= 2 ? [1, 0, ...Array.from({ length: proctorsPerRoom - 2 }, (_, i) => i + 2)] : [0];
+      ownSubjEntries.forEach((e) => placeEntry(e, gt2FirstOrder));
 
-    assignmentShifts[sess.id] = {
-      rooms: roomsAssign,
-      reserves,
-      vp: vpIds,
-      gs: gsIds,
-      notes: {},
-    };
+      // Pass 3: Place all remaining teachers from subjectRoster into remaining open slots
+      const remainingEntries = subjectRoster.filter((e) => !placedInShift.has(e.teacherId));
+      // Shuffle lightly so GT1/GT2 distribution stays balanced across subjects in the session
+      remainingEntries.sort((a, b) => a.jitter - b.jitter);
+      remainingEntries.forEach((e) => placeEntry(e));
+
+      const shiftReserves = sessionReserves.filter((id) => !placedInShift.has(id));
+      shiftReserves.forEach((id) => workedInThisSession.add(id));
+
+      assignmentShifts[sess.id] = {
+        rooms: roomsAssign,
+        reserves: shiftReserves,
+        vp: vpIds,
+        gs: gsIds,
+        notes: {},
+      };
+    });
+
+    // Count 1 session ("buổi thi") per teacher who participated in this session
+    workedInThisSession.forEach((tId) => {
+      sessionsAssignedByTeacher.set(tId, (sessionsAssignedByTeacher.get(tId) || 0) + 1);
+    });
   });
 
   return {
@@ -1681,6 +1750,45 @@ export function auditSmartAssignment(shifts = [], assignment = null, filterResul
   );
   const unassignedTeachers = workloadList.filter((w) => w.totalShifts === 0);
 
+  // Check mandatory full-session coverage: within a multi-subject session ("Buổi thi"),
+  // any room proctor assigned to that session should proctor ALL subjects in that session.
+  const partialSessionDuty = [];
+  const auditSessionGroups = new Map();
+  confirmedShifts.forEach((sess) => {
+    const meta = getSessionGroupMeta(sess);
+    if (!auditSessionGroups.has(meta.key)) {
+      auditSessionGroups.set(meta.key, { label: meta.label, shifts: [] });
+    }
+    auditSessionGroups.get(meta.key).shifts.push(sess);
+  });
+  auditSessionGroups.forEach((grp) => {
+    if (grp.shifts.length < 2) return;
+    const teacherCounts = new Map();
+    grp.shifts.forEach((sess) => {
+      const sa = assignment?.shifts?.[sess.id];
+      if (!sa) return;
+      const inRooms = new Set();
+      Object.values(sa.rooms || {}).forEach((arr) => {
+        (arr || []).filter(Boolean).forEach((tId) => inRooms.add(tId));
+      });
+      inRooms.forEach((tId) => {
+        teacherCounts.set(tId, (teacherCounts.get(tId) || 0) + 1);
+      });
+    });
+    teacherCounts.forEach((cnt, tId) => {
+      if (cnt > 0 && cnt < grp.shifts.length) {
+        const mt = masterMap.get(tId);
+        partialSessionDuty.push({
+          sessionLabel: grp.label,
+          teacherId: tId,
+          teacherName: mt ? formatFullName(mt.ho, mt.ten) : tId,
+          assignedSubjects: cnt,
+          totalSubjects: grp.shifts.length,
+        });
+      }
+    });
+  });
+
   // Dashboard 12 metrics (Section 7)
   const vpNvCount = masterTeachers.filter((t) => t.role === 'VP' || t.category === 'Nhân viên').length;
   const bienCheCount = masterTeachers.filter((t) => !(t.role === 'VP' || t.category === 'Nhân viên') && t.category === 'Biên chế').length;
@@ -1712,6 +1820,7 @@ export function auditSmartAssignment(shifts = [], assignment = null, filterResul
       understaffedRooms,
       shortageShifts,
       weakHealthViolations,
+      partialSessionDuty,
     },
     hasWarnings:
       duplicateInShift.length > 0 ||
@@ -1720,7 +1829,8 @@ export function auditSmartAssignment(shifts = [], assignment = null, filterResul
       ineligibleAssigned.length > 0 ||
       understaffedRooms.length > 0 ||
       shortageShifts.length > 0 ||
-      weakHealthViolations.length > 0,
+      weakHealthViolations.length > 0 ||
+      partialSessionDuty.length > 0,
     totalWarningCount:
       duplicateInShift.length +
       twoRoomsSameShift.length +
@@ -1728,7 +1838,8 @@ export function auditSmartAssignment(shifts = [], assignment = null, filterResul
       ineligibleAssigned.length +
       understaffedRooms.length +
       shortageShifts.length +
-      weakHealthViolations.length,
+      weakHealthViolations.length +
+      partialSessionDuty.length,
     kpis,
     categoryShiftCounts,
     workloadList,

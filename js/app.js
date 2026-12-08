@@ -2429,12 +2429,17 @@ function buildOfficialCouncil(smartExam, masterDb) {
   const allRoomNamesSet = new Set();
   confirmedShifts.forEach((s) => (s.roomList || []).forEach((r) => allRoomNamesSet.add(r)));
   const roomNames = Array.from(allRoomNamesSet).sort(compareRoomNames);
-  const rooms = roomNames.map((name, idx) => ({
-    id: `rm_${idx + 1}_${name}`,
-    name,
-    studentCount: 28,
-    zone: '',
-  }));
+  const roomConfigs = smartExam.roomConfigs || {};
+  const rooms = roomNames.map((name, idx) => {
+    const cfg = roomConfigs[name] || {};
+    const parsedCnt = Number(cfg.studentCount);
+    return {
+      id: `rm_${idx + 1}_${name}`,
+      name,
+      studentCount: Number.isFinite(parsedCnt) && parsedCnt >= 0 ? parsedCnt : 28,
+      zone: String(cfg.zone || ''),
+    };
+  });
   const roomByName = new Map(rooms.map((r) => [r.name, r.id]));
 
   const teachers = (masterDb.teachers || []).map((mt) => ({

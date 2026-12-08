@@ -1,7 +1,7 @@
 // js/smart-ui.js
 // Interactive UI controller for Smart Invigilator Allocation (7 integrated steps covering Sections 1-10).
 
-import { nextId } from './importers.js';
+import { importRoomsFromExcel, nextId } from './importers.js';
 import {
   expandRoomListFromCount,
   extractScheduleFromImage,
@@ -51,7 +51,7 @@ import {
   saveSmartExam,
   saveSmartMeta,
 } from './store-smart.js';
-import { formatFullName, normalizeViName, stripAccentsUpper } from './subjects.js';
+import { compareRoomNames, formatFullName, normalizeViName, stripAccentsUpper } from './subjects.js';
 
 const SMART_STEPS = [
   { id: 1, num: '1', label: 'DS Giáo viên gốc' },
@@ -826,10 +826,31 @@ export function createSmartController(bridge) {
     persistAll();
   }
 
+  function ensureRoomConfigs(shiftsList) {
+    if (!smartExam.roomConfigs || typeof smartExam.roomConfigs !== 'object') {
+      smartExam.roomConfigs = {};
+    }
+    const uniqueSet = new Set();
+    (shiftsList || []).forEach((s) => (s.roomList || []).forEach((rn) => {
+      const clean = String(rn || '').trim();
+      if (clean) uniqueSet.add(clean);
+    }));
+    const sortedRooms = Array.from(uniqueSet).sort(compareRoomNames);
+    sortedRooms.forEach((rn) => {
+      if (!smartExam.roomConfigs[rn]) {
+        smartExam.roomConfigs[rn] = { studentCount: 28, zone: '' };
+      }
+    });
+    return sortedRooms;
+  }
+
   function renderStep3(main) {
     const canEdit = canPerform(smartMeta, 'edit_schedule', smartExam);
     const imp = smartExam.scheduleImport || {};
     const shifts = smartExam.shifts || [];
+    const activeRooms = ensureRoomConfigs(shifts);
+    const totalStudents = activeRooms.reduce((sum, rn) => sum + (Number(smartExam.roomConfigs[rn]?.studentCount) || 0), 0);
+    const avgStudents = activeRooms.length > 0 ? Math.round((totalStudents / activeRooms.length) * 10) / 10 : 0;
 
     main.innerHTML = `
       <div class="card">
@@ -974,6 +995,93 @@ export function createSmartController(bridge) {
           <button class="btn btn-success" id="s3-confirm-shifts" ${!canEdit || shifts.length === 0 ? 'disabled' : ''}>
             ✅ Xác nhận Lịch thi chính thức (${shifts.length} ca)
           </button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">🏫 Quản lý Số lượng Phòng thi &amp; Số lượng Thí sinh mỗi phòng</h2>
+            <p class="card-desc">Thiết lập tổng số phòng thi và sĩ số thí sinh từng phòng — dữ liệu tự động đồng bộ vào File 1B (Tổng HS), File 2 (Số đề thi), File 3 (Thu bài) và File 4 (Điểm danh).</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <label class="btn btn-sm btn-outline file-btn" title="Nhập danh sách phòng và sĩ số từ file Excel/CSV">
+              📥 Nhập phòng &amp; sĩ số (.xlsx/.csv)
+              <input type="file" id="s3-import-rooms-file" accept=".xlsx,.xls,.csv,.txt" hidden ${canEdit ? '' : 'disabled'} />
+            </label>
+            <button class="btn btn-sm btn-outline" id="s3-paste-counts" ${!canEdit || activeRooms.length === 0 ? 'disabled' : ''}>📋 Dán cột sĩ số từ Excel</button>
+            <button class="btn btn-sm btn-primary" id="s3-add-room" ${!canEdit || shifts.length === 0 ? 'disabled' : ''}>+ Thêm phòng thi</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card ok">
+            <div class="kpi-label">Tổng số phòng thi</div>
+            <div class="kpi-val" id="s3-kpi-room-count">${activeRooms.length}</div>
+            <div class="kpi-sub">Đã loại trừ phòng: ${esc(bridge.getAppMeta().excludedRoomNumbers || 'Không')}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Tổng số thí sinh</div>
+            <div class="kpi-val" id="s3-kpi-student-total">${totalStudents}</div>
+            <div class="kpi-sub">Dùng tính số đề &amp; bảng điểm danh</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Trung bình / phòng</div>
+            <div class="kpi-val" id="s3-kpi-student-avg">${avgStudents}</div>
+            <div class="kpi-sub">Thí sinh / phòng thi</div>
+          </div>
+        </div>
+
+        <div class="template-bar" style="margin-bottom:12px">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <strong style="font-size:12.5px">⚡ Tạo nhanh số phòng cho tất cả ca:</strong>
+            <input type="number" id="s3-quick-room-cnt" min="1" max="100" value="${activeRooms.length || 40}" style="width:78px" ${canEdit ? '' : 'disabled'} />
+            <button class="btn btn-xs btn-primary" id="s3-apply-quick-rooms" ${!canEdit || shifts.length === 0 ? 'disabled' : ''}>Áp dụng số phòng</button>
+          </div>
+          <span style="color:#cbd5e1">|</span>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <strong style="font-size:12.5px">👥 Sĩ số mặc định tất cả phòng:</strong>
+            <input type="number" id="s3-bulk-student-cnt" min="0" max="120" value="28" style="width:74px" ${canEdit ? '' : 'disabled'} />
+            <button class="btn btn-xs btn-outline" id="s3-apply-bulk-students" ${!canEdit || activeRooms.length === 0 ? 'disabled' : ''}>Áp dụng tất cả</button>
+          </div>
+        </div>
+
+        <div class="table-wrap" style="max-height:380px">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="c" style="width:54px">STT</th>
+                <th style="width:150px">TÊN PHÒNG THI</th>
+                <th class="c" style="width:165px">SỐ LƯỢNG THÍ SINH</th>
+                <th>KHU VỰC / DÃY / TẦNG (GHI CHÚ)</th>
+                <th class="c" style="width:90px">THAO TÁC</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                activeRooms.length === 0
+                  ? `<tr><td colspan="5" class="c" style="padding:18px;color:#64748b">Chưa có phòng thi nào. Hãy thêm ít nhất 1 ca thi ở bảng trên để hiển thị danh sách phòng và sĩ số thí sinh.</td></tr>`
+                  : activeRooms
+                      .map((rn, idx) => {
+                        const cfg = smartExam.roomConfigs[rn] || { studentCount: 28, zone: '' };
+                        return `<tr>
+                          <td class="c">${idx + 1}</td>
+                          <td><strong>${esc(rn)}</strong></td>
+                          <td class="c">
+                            <input type="number" min="0" max="150" class="s3-rm-stu" data-rm="${esc(rn)}" value="${Number(cfg.studentCount) ?? 28}" style="width:96px;text-align:center;font-weight:700" ${canEdit ? '' : 'disabled'} />
+                          </td>
+                          <td>
+                            <input type="text" class="s3-rm-zone" data-rm="${esc(rn)}" value="${esc(cfg.zone || '')}" placeholder="VD: Tầng trệt / Dãy A..." ${canEdit ? '' : 'disabled'} />
+                          </td>
+                          <td class="c">
+                            <button class="btn btn-xs btn-ghost-danger s3-rm-del" data-rm="${esc(rn)}" title="Xoá phòng này khỏi tất cả các ca thi" ${canEdit ? '' : 'disabled'}>Xoá</button>
+                          </td>
+                        </tr>`;
+                      })
+                      .join('')
+              }
+            </tbody>
+          </table>
         </div>
       </div>
 
@@ -1175,6 +1283,190 @@ export function createSmartController(bridge) {
       render();
       toast(`Đã xác nhận ${smartExam.shifts.length} ca thi! Đã mở khoá Bước 4 (Lọc Giám thị).`);
     };
+
+    // Room Count & Per-Room Student Count Event Handlers
+    const refreshRoomKpis = () => {
+      const curRooms = ensureRoomConfigs(smartExam.shifts);
+      const sum = curRooms.reduce((acc, rn) => acc + (Number(smartExam.roomConfigs[rn]?.studentCount) || 0), 0);
+      const avg = curRooms.length > 0 ? Math.round((sum / curRooms.length) * 10) / 10 : 0;
+      const elCnt = document.getElementById('s3-kpi-room-count');
+      const elSum = document.getElementById('s3-kpi-student-total');
+      const elAvg = document.getElementById('s3-kpi-student-avg');
+      if (elCnt) elCnt.textContent = String(curRooms.length);
+      if (elSum) elSum.textContent = String(sum);
+      if (elAvg) elAvg.textContent = String(avg);
+    };
+
+    main.querySelectorAll('.s3-rm-stu').forEach((inp) => {
+      inp.oninput = () => {
+        if (!requirePerm('edit_schedule')) return;
+        const rn = inp.dataset.rm;
+        if (!smartExam.roomConfigs[rn]) smartExam.roomConfigs[rn] = { studentCount: 28, zone: '' };
+        smartExam.roomConfigs[rn].studentCount = Math.max(0, parseInt(inp.value, 10) || 0);
+        refreshRoomKpis();
+        persistAll();
+      };
+    });
+
+    main.querySelectorAll('.s3-rm-zone').forEach((inp) => {
+      inp.onchange = () => {
+        if (!requirePerm('edit_schedule')) return;
+        const rn = inp.dataset.rm;
+        if (!smartExam.roomConfigs[rn]) smartExam.roomConfigs[rn] = { studentCount: 28, zone: '' };
+        smartExam.roomConfigs[rn].zone = inp.value.trim();
+        persistAll();
+      };
+    });
+
+    main.querySelectorAll('.s3-rm-del').forEach((btn) => {
+      btn.onclick = () => {
+        if (!requirePerm('edit_schedule')) return;
+        const rn = btn.dataset.rm;
+        smartExam.shifts.forEach((s) => {
+          s.roomList = (s.roomList || []).filter((x) => x !== rn);
+          s.roomCount = s.roomList.length;
+        });
+        delete smartExam.roomConfigs[rn];
+        markShiftsUnconfirmed();
+        render();
+        toast(`Đã xoá phòng ${rn} khỏi tất cả các ca thi.`);
+      };
+    });
+
+    const btnQuickRooms = document.getElementById('s3-apply-quick-rooms');
+    if (btnQuickRooms) {
+      btnQuickRooms.onclick = () => {
+        if (!requirePerm('edit_schedule')) return;
+        const cnt = Math.max(1, Math.min(100, parseInt(document.getElementById('s3-quick-room-cnt')?.value, 10) || 1));
+        const spec = (document.getElementById('s3-excluded-rooms')?.value || '').trim();
+        bridge.getAppMeta().excludedRoomNumbers = spec;
+        const generated = expandRoomListFromCount(cnt, spec);
+        smartExam.shifts.forEach((s) => {
+          s.roomList = [...generated];
+          s.roomCount = generated.length;
+        });
+        ensureRoomConfigs(smartExam.shifts);
+        markShiftsUnconfirmed();
+        render();
+        toast(`Đã áp dụng ${generated.length} phòng thi cho tất cả ${smartExam.shifts.length} ca thi!`);
+      };
+    }
+
+    const btnBulkStu = document.getElementById('s3-apply-bulk-students');
+    if (btnBulkStu) {
+      btnBulkStu.onclick = () => {
+        if (!requirePerm('edit_schedule')) return;
+        const val = Math.max(0, parseInt(document.getElementById('s3-bulk-student-cnt')?.value, 10) || 0);
+        const curRooms = ensureRoomConfigs(smartExam.shifts);
+        curRooms.forEach((rn) => {
+          smartExam.roomConfigs[rn].studentCount = val;
+        });
+        persistAll();
+        render();
+        toast(`Đã đặt sĩ số ${val} thí sinh cho tất cả ${curRooms.length} phòng thi.`);
+      };
+    }
+
+    const btnAddRoom = document.getElementById('s3-add-room');
+    if (btnAddRoom) {
+      btnAddRoom.onclick = () => {
+        if (!requirePerm('edit_schedule')) return;
+        const curRooms = ensureRoomConfigs(smartExam.shifts);
+        let maxNum = 0;
+        curRooms.forEach((rn) => {
+          const m = String(rn).match(/(\d+)/);
+          if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10));
+        });
+        const newName = `P${String(maxNum + 1).padStart(2, '0')}`;
+        smartExam.shifts.forEach((s) => {
+          if (!s.roomList) s.roomList = [];
+          if (!s.roomList.includes(newName)) s.roomList.push(newName);
+          s.roomCount = s.roomList.length;
+        });
+        smartExam.roomConfigs[newName] = { studentCount: 28, zone: '' };
+        markShiftsUnconfirmed();
+        render();
+        toast(`Đã thêm phòng thi ${newName}.`);
+      };
+    }
+
+    const btnPasteCounts = document.getElementById('s3-paste-counts');
+    if (btnPasteCounts) {
+      btnPasteCounts.onclick = () => {
+        if (!requirePerm('edit_schedule')) return;
+        const curRooms = ensureRoomConfigs(smartExam.shifts);
+        openModal(
+          `
+          <h3 style="margin-top:0">📋 Dán nhanh cột Số lượng thí sinh từ Excel</h3>
+          <p style="font-size:13px;color:#475569">Copy cột sĩ số từ Excel (mỗi dòng 1 số, hoặc cách nhau bằng dấu phẩy) để áp dụng lần lượt cho <strong>${curRooms.length} phòng</strong> (${esc(curRooms[0] || '')} → ${esc(curRooms[curRooms.length - 1] || '')}):</p>
+          <textarea id="s3-paste-stu-ta" rows="8" placeholder="28\n30\n27\n29..."></textarea>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+            <button class="btn btn-outline" id="m-cancel">Huỷ</button>
+            <button class="btn btn-primary" id="m-apply">Áp dụng sĩ số</button>
+          </div>
+        `,
+          (box, close) => {
+            box.querySelector('#m-cancel').onclick = close;
+            box.querySelector('#m-apply').onclick = () => {
+              const raw = box.querySelector('#s3-paste-stu-ta').value || '';
+              const nums = raw
+                .split(/[\r\n,;\t\s]+/)
+                .map((x) => parseInt(x.trim(), 10))
+                .filter((n) => Number.isFinite(n) && n >= 0);
+              if (nums.length === 0) {
+                toast('Không tìm thấy số lượng thí sinh hợp lệ.', 'warn');
+                return;
+              }
+              const applied = Math.min(nums.length, curRooms.length);
+              for (let i = 0; i < applied; i++) {
+                smartExam.roomConfigs[curRooms[i]].studentCount = nums[i];
+              }
+              persistAll();
+              close();
+              render();
+              toast(`Đã cập nhật sĩ số cho ${applied}/${curRooms.length} phòng thi!`);
+            };
+          }
+        );
+      };
+    }
+
+    const inpImportRooms = document.getElementById('s3-import-rooms-file');
+    if (inpImportRooms) {
+      inpImportRooms.onchange = async () => {
+        const file = inpImportRooms.files?.[0];
+        inpImportRooms.value = '';
+        if (!file || !requirePerm('edit_schedule')) return;
+        try {
+          const buf = await file.arrayBuffer();
+          const imported = await importRoomsFromExcel(buf, file.name);
+          if (!imported || imported.length === 0) {
+            toast('Không đọc được danh sách phòng và sĩ số từ file này.', 'warn');
+            return;
+          }
+          const names = imported.map((r) => String(r.name || '').trim()).filter(Boolean);
+          imported.forEach((r) => {
+            const rn = String(r.name || '').trim();
+            if (!rn) return;
+            smartExam.roomConfigs[rn] = {
+              studentCount: Number.isFinite(Number(r.studentCount)) ? Number(r.studentCount) : 28,
+              zone: String(r.zone || ''),
+            };
+          });
+          if (smartExam.shifts.length > 0 && names.length > 0) {
+            smartExam.shifts.forEach((s) => {
+              s.roomList = [...names];
+              s.roomCount = names.length;
+            });
+          }
+          markShiftsUnconfirmed();
+          render();
+          toast(`Đã nhập ${names.length} phòng thi kèm sĩ số từ "${file.name}"!`);
+        } catch (err) {
+          toast(err.message || 'Lỗi khi nhập file phòng thi.', 'err');
+        }
+      };
+    }
 
     document.getElementById('s3-prev').onclick = () => {
       smartStep = 2;
@@ -2271,8 +2563,11 @@ export function createSmartController(bridge) {
     if (w.shortageShifts.length) {
       blocks.push(`• <strong>Ca thiếu nguồn đủ ĐK (${w.shortageShifts.length}):</strong> ${w.shortageShifts.map((d) => `${esc(d.shiftLabel)} (thiếu ${d.shortage})`).join('; ')}`);
     }
+    if (w.partialSessionDuty?.length) {
+      blocks.push(`• <strong>Chưa coi đủ tất cả các môn trong buổi (${w.partialSessionDuty.length}):</strong> ${w.partialSessionDuty.slice(0, 6).map((d) => `${esc(d.teacherName)} (${esc(d.sessionLabel)}: ${d.assignedSubjects}/${d.totalSubjects} môn)`).join('; ')}${w.partialSessionDuty.length > 6 ? '...' : ''}`);
+    }
     if (blocks.length === 0) {
-      return `<div class="alert-box ok" style="margin-top:10px">✅ <strong>Kiểm tra 7 quy tắc hợp lệ đạt 100%:</strong> Không trùng ca, không 2 phòng/ca, 100% đủ ĐK lọc, đúng phòng sức khoẻ yếu, đủ GT theo quy định.</div>`;
+      return `<div class="alert-box ok" style="margin-top:10px">✅ <strong>Kiểm tra 8 quy tắc hợp lệ đạt 100%:</strong> Ưu tiên Biên chế, coi đủ tất cả các môn trong cùng buổi, không trùng ca, không 2 phòng/ca, 100% đủ ĐK lọc, đúng phòng sức khoẻ yếu, đủ GT theo quy định.</div>`;
     }
     return `<div class="alert-box danger" style="margin-top:10px">⚠️ <strong>Cảnh báo xung đột phân công (${audit.totalWarningCount} vấn đề):</strong><br/>${blocks.join('<br/>')}</div>`;
   }
