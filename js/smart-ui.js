@@ -20,6 +20,7 @@ import {
   importLeaveScheduleXlsx,
   importMasterRosterXlsx,
   importShiftMatrixXlsx,
+  isTeacherOnLeaveForShift,
   matchMatrixToMaster,
   mergeMasterRoster,
   proposeSmartAssignment,
@@ -75,6 +76,7 @@ export function createSmartController(bridge) {
   let fCategory = 'ALL';
   let fHealth = 'ALL';
   let fPrioRoom = 'ALL';
+  let fSelected = 'ALL'; // 'ALL' | 'SELECTED' | 'UNSELECTED'
   let tSortBy = 'code';
 
   let activeFilterShiftId = null;
@@ -202,10 +204,98 @@ export function createSmartController(bridge) {
   }
 
   // ==========================================================================
-  // S1: QUẢN LÝ GIÁO VIÊN – DỮ LIỆU GỐC
+  // S1: QUẢN LÝ GIÁO VIÊN – DỮ LIỆU GỐC & CHỌN NGUỒN ĐƯA SANG MA TRẬN / LỌC
   // ==========================================================================
+  function getSelectedIdSet() {
+    if (!Array.isArray(smartExam.selectedTeacherIds)) {
+      return new Set(masterDb.teachers.map((t) => t.id));
+    }
+    const validIds = new Set(masterDb.teachers.map((t) => t.id));
+    const sel = new Set();
+    smartExam.selectedTeacherIds.forEach((id) => {
+      if (validIds.has(id)) sel.add(id);
+    });
+    return sel;
+  }
+
+  function getSelectedMasterTeachers() {
+    if (!Array.isArray(smartExam.selectedTeacherIds)) {
+      return masterDb.teachers;
+    }
+    const sel = getSelectedIdSet();
+    return masterDb.teachers.filter((t) => sel.has(t.id));
+  }
+
+  function setSelectedIdSet(nextSet) {
+    const allIds = masterDb.teachers.map((t) => t.id);
+    const allChecked = allIds.length > 0 && allIds.every((id) => nextSet.has(id));
+    smartExam.selectedTeacherIds = allChecked ? null : allIds.filter((id) => nextSet.has(id));
+    syncFilterAndPurgeAssignment();
+    persistAll();
+  }
+
+  function getEffectiveFilterConfig() {
+    return {
+      ...(smartExam.filterConfig || {}),
+      leaveExcludeWholeDay: Boolean(smartExam.leaveExcludeWholeDay),
+    };
+  }
+
+  function syncFilterAndPurgeAssignment() {
+    const activeTeachers = getSelectedMasterTeachers();
+    const activeIds = new Set(activeTeachers.map((t) => t.id));
+    const confirmedShifts = (smartExam.shifts || []).filter((s) => s.confirmed);
+    const effCfg = getEffectiveFilterConfig();
+    const lvRes = smartExam.leaveData
+      ? matchMatrixToMaster(smartExam.leaveData, activeTeachers, smartExam.leaveMatchOverrides || {}, masterDb.teachers)
+      : null;
+
+    // Auto-refresh filterResult if shifts are confirmed and filterResult already existed
+    if (smartExam.shiftsConfirmed && confirmedShifts.length > 0 && smartExam.filterResult) {
+      const mRes = smartExam.matrixData
+        ? matchMatrixToMaster(smartExam.matrixData, activeTeachers, smartExam.manualMatchOverrides || {}, masterDb.teachers)
+        : null;
+      smartExam.filterResult = runSmartFilter(
+        smartExam.shifts,
+        activeTeachers,
+        smartExam.matrixData,
+        mRes,
+        effCfg,
+        smartExam.leaveData,
+        lvRes
+      );
+    }
+
+    // Hard purge: remove any unchecked or on-leave teacher from existing assignment immediately
+    if (smartExam.assignment?.shifts) {
+      const leaveOpts = {
+        allShifts: confirmedShifts,
+        excludeWholeDay: Boolean(smartExam.leaveExcludeWholeDay),
+      };
+      confirmedShifts.forEach((sess) => {
+        const sa = smartExam.assignment.shifts[sess.id];
+        if (!sa) return;
+        const shouldRemove = (tId) => {
+          if (!tId) return false;
+          if (!activeIds.has(tId)) return true;
+          if (smartExam.leaveData && lvRes) {
+            return isTeacherOnLeaveForShift(tId, sess, smartExam.leaveData, lvRes, leaveOpts).onLeave;
+          }
+          return false;
+        };
+        Object.keys(sa.rooms || {}).forEach((rm) => {
+          sa.rooms[rm] = (sa.rooms[rm] || []).map((tId) => (shouldRemove(tId) ? null : tId));
+        });
+        sa.reserves = (sa.reserves || []).filter((tId) => !shouldRemove(tId));
+        sa.vp = (sa.vp || []).filter((tId) => !shouldRemove(tId));
+        sa.gs = (sa.gs || []).filter((tId) => !shouldRemove(tId));
+      });
+    }
+  }
+
   function getFilteredMasterTeachers() {
     const q = normalizeViName(teacherSearch);
+    const selSet = getSelectedIdSet();
     const list = masterDb.teachers.filter((t) => {
       if (fSubject !== 'ALL' && t.subject !== fSubject) return false;
       if (fRole !== 'ALL' && t.role !== fRole) return false;
@@ -214,6 +304,8 @@ export function createSmartController(bridge) {
       if (fHealth === 'NORMAL' && t.healthLimited) return false;
       if (fPrioRoom === 'HAS' && !(t.allowedRoomNames && t.allowedRoomNames.length > 0)) return false;
       if (fPrioRoom === 'NONE' && t.allowedRoomNames && t.allowedRoomNames.length > 0) return false;
+      if (fSelected === 'SELECTED' && !selSet.has(t.id)) return false;
+      if (fSelected === 'UNSELECTED' && selSet.has(t.id)) return false;
       if (q) {
         const hay = normalizeViName(`${t.code} ${t.ho} ${t.ten} ${t.subject} ${t.note}`);
         if (!hay.includes(q)) return false;
@@ -231,12 +323,17 @@ export function createSmartController(bridge) {
 
   function renderMasterTeacherRowsHtml(list, canEdit) {
     if (list.length === 0) {
-      return `<tr><td colspan="10" class="c" style="padding:24px;color:#64748b">Không có giáo viên nào khớp bộ lọc. Hãy tải file <code>Mau_Danh_Sach_Giao_Vien_Toan_Truong.xlsx</code> hoặc bấm <strong>+ Thêm Giáo viên</strong>.</td></tr>`;
+      return `<tr><td colspan="11" class="c" style="padding:24px;color:#64748b">Không có giáo viên nào khớp bộ lọc. Hãy tải file <code>Mau_Danh_Sach_Giao_Vien_Toan_Truong.xlsx</code> hoặc bấm <strong>+ Thêm Giáo viên</strong>.</td></tr>`;
     }
+    const selSet = getSelectedIdSet();
     return list
-      .map(
-        (t, idx) => `
-      <tr>
+      .map((t, idx) => {
+        const checked = selSet.has(t.id);
+        return `
+      <tr style="${checked ? '' : 'opacity:0.55;background:#f8fafc'}">
+        <td class="c">
+          <input type="checkbox" class="m-chk-select" data-id="${t.id}" ${checked ? 'checked' : ''} ${canEdit ? '' : 'disabled'} title="Chọn giáo viên này đưa sang Ma trận &amp; Lọc 3 nhóm" />
+        </td>
         <td class="c">${idx + 1}</td>
         <td class="c"><span class="badge badge-gray">${esc(t.code)}</span></td>
         <td>${esc(t.ho)}</td>
@@ -253,12 +350,45 @@ export function createSmartController(bridge) {
           </div>
         </td>
       </tr>
-    `
-      )
+    `;
+      })
       .join('');
   }
 
+  function updateStep1SelectionIndicators(visibleList) {
+    const selSet = getSelectedIdSet();
+    const selCntEl = document.getElementById('s1-sel-cnt');
+    if (selCntEl) selCntEl.textContent = String(selSet.size);
+    const kpiSelEl = document.getElementById('s1-kpi-sel-sub');
+    if (kpiSelEl) kpiSelEl.textContent = `Đã chọn lọc: ${selSet.size} / ${masterDb.teachers.length} GV`;
+    const chkAll = document.getElementById('s1-select-all');
+    if (chkAll) {
+      const vis = visibleList || getFilteredMasterTeachers();
+      const visChecked = vis.filter((t) => selSet.has(t.id)).length;
+      chkAll.checked = vis.length > 0 && visChecked === vis.length;
+      chkAll.indeterminate = visChecked > 0 && visChecked < vis.length;
+    }
+  }
+
   function bindMasterTableEvents(tbody, canEdit) {
+    tbody.querySelectorAll('.m-chk-select').forEach((chk) => {
+      chk.onchange = () => {
+        if (!requirePerm('manage_master_teachers')) {
+          chk.checked = !chk.checked;
+          return;
+        }
+        const nextSet = getSelectedIdSet();
+        if (chk.checked) nextSet.add(chk.dataset.id);
+        else nextSet.delete(chk.dataset.id);
+        setSelectedIdSet(nextSet);
+        const tr = chk.closest('tr');
+        if (tr) {
+          tr.style.opacity = chk.checked ? '' : '0.55';
+          tr.style.background = chk.checked ? '' : '#f8fafc';
+        }
+        updateStep1SelectionIndicators();
+      };
+    });
     tbody.querySelectorAll('.m-btn-edit').forEach((btn) => {
       btn.onclick = () => {
         if (!requirePerm('manage_master_teachers')) return;
@@ -272,6 +402,10 @@ export function createSmartController(bridge) {
         const t = masterDb.teachers.find((x) => x.id === btn.dataset.id);
         if (!t) return;
         masterDb.teachers = masterDb.teachers.filter((x) => x.id !== t.id);
+        if (Array.isArray(smartExam.selectedTeacherIds)) {
+          smartExam.selectedTeacherIds = smartExam.selectedTeacherIds.filter((id) => id !== t.id);
+        }
+        syncFilterAndPurgeAssignment();
         logAndSave('Xoá GV gốc', `${t.code} - ${formatFullName(t.ho, t.ten)} (Lịch sử cũ vẫn giữ nguyên snapshot)`);
         toast(`Đã xoá ${formatFullName(t.ho, t.ten)} khỏi DS gốc (hồ sơ lịch sử cũ không bị ảnh hưởng).`);
         render();
@@ -315,7 +449,7 @@ export function createSmartController(bridge) {
           <div class="kpi-card ok">
             <div class="kpi-label">Tổng nhân sự gốc</div>
             <div class="kpi-val">${masterDb.teachers.length}</div>
-            <div class="kpi-sub">Lưu bền vững nhiều kỳ thi</div>
+            <div class="kpi-sub" id="s1-kpi-sel-sub">Đã chọn lọc: ${getSelectedIdSet().size} / ${masterDb.teachers.length} GV</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">Nhóm 1 (VP + Nhân viên)</div>
@@ -382,6 +516,11 @@ export function createSmartController(bridge) {
             <option value="HAS" ${fPrioRoom === 'HAS' ? 'selected' : ''}>Có phòng ưu tiên</option>
             <option value="NONE" ${fPrioRoom === 'NONE' ? 'selected' : ''}>Không</option>
           </select>
+          <select id="s1-f-sel">
+            <option value="ALL" ${fSelected === 'ALL' ? 'selected' : ''}>Trạng thái chọn: Tất cả</option>
+            <option value="SELECTED" ${fSelected === 'SELECTED' ? 'selected' : ''}>☑️ Đã chọn đưa sang Lọc</option>
+            <option value="UNSELECTED" ${fSelected === 'UNSELECTED' ? 'selected' : ''}>☐ Chưa chọn (không lọc)</option>
+          </select>
           <select id="s1-sort">
             <option value="code" ${tSortBy === 'code' ? 'selected' : ''}>Sắp xếp: Mã GV</option>
             <option value="ten" ${tSortBy === 'ten' ? 'selected' : ''}>Sắp xếp: Tên A–Z</option>
@@ -390,14 +529,27 @@ export function createSmartController(bridge) {
           </select>
         </div>
 
-        <div style="font-size:12.5px;color:#475569;margin-bottom:8px">
-          Đang hiển thị <strong id="s1-shown-cnt">${list.length}</strong> / ${masterDb.teachers.length} giáo viên
+        <div class="template-bar" style="margin-bottom:10px;justify-content:space-between">
+          <div style="font-size:12.5px;color:#1e293b">
+            ✅ Đã chọn đưa sang <strong>Ma trận &amp; Lọc 3 nhóm</strong>:
+            <strong id="s1-sel-cnt" style="color:var(--primary)">${getSelectedIdSet().size}</strong> / ${masterDb.teachers.length} giáo viên
+            <span style="color:#64748b;margin-left:8px">(Đang hiển thị <strong id="s1-shown-cnt">${list.length}</strong> GV)</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-xs btn-primary" id="s1-sel-all-btn" ${canEdit && masterDb.teachers.length ? '' : 'disabled'}>☑️ Chọn tất cả (${masterDb.teachers.length})</button>
+            <button class="btn btn-xs btn-outline" id="s1-sel-none-btn" ${canEdit && masterDb.teachers.length ? '' : 'disabled'}>☐ Bỏ chọn tất cả</button>
+            <button class="btn btn-xs btn-outline" id="s1-sel-filtered-btn" ${canEdit && list.length ? '' : 'disabled'}>☑️ Chọn theo bộ lọc</button>
+            <button class="btn btn-xs btn-outline" id="s1-unsel-filtered-btn" ${canEdit && list.length ? '' : 'disabled'}>☐ Bỏ chọn theo bộ lọc</button>
+          </div>
         </div>
 
         <div class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
+                <th class="c" style="width:44px">
+                  <input type="checkbox" id="s1-select-all" title="Chọn / bỏ chọn tất cả giáo viên đang hiển thị" ${canEdit ? '' : 'disabled'} />
+                </th>
                 <th class="c" style="width:45px">STT</th>
                 <th class="c" style="width:76px">MÃ GV</th>
                 <th>HỌ ĐỆM</th>
@@ -423,6 +575,7 @@ export function createSmartController(bridge) {
 
     const tbody = document.getElementById('s1-tbody');
     bindMasterTableEvents(tbody, canEdit);
+    updateStep1SelectionIndicators(list);
 
     const refreshTableInPlace = () => {
       const nextList = getFilteredMasterTeachers();
@@ -433,6 +586,59 @@ export function createSmartController(bridge) {
         tb.innerHTML = renderMasterTeacherRowsHtml(nextList, canEdit);
         bindMasterTableEvents(tb, canEdit);
       }
+      updateStep1SelectionIndicators(nextList);
+    };
+
+    const chkAll = document.getElementById('s1-select-all');
+    if (chkAll) {
+      chkAll.onchange = () => {
+        if (!requirePerm('manage_master_teachers')) {
+          updateStep1SelectionIndicators();
+          return;
+        }
+        const vis = getFilteredMasterTeachers();
+        const nextSet = getSelectedIdSet();
+        vis.forEach((t) => {
+          if (chkAll.checked) nextSet.add(t.id);
+          else nextSet.delete(t.id);
+        });
+        setSelectedIdSet(nextSet);
+        refreshTableInPlace();
+      };
+    }
+
+    document.getElementById('s1-sel-all-btn').onclick = () => {
+      if (!requirePerm('manage_master_teachers')) return;
+      setSelectedIdSet(new Set(masterDb.teachers.map((t) => t.id)));
+      refreshTableInPlace();
+      toast(`Đã chọn tất cả ${masterDb.teachers.length} giáo viên đưa sang Ma trận & Lọc 3 nhóm.`);
+    };
+
+    document.getElementById('s1-sel-none-btn').onclick = () => {
+      if (!requirePerm('manage_master_teachers')) return;
+      setSelectedIdSet(new Set());
+      refreshTableInPlace();
+      toast('Đã bỏ chọn tất cả giáo viên — hãy tích chọn những giáo viên cần đưa sang Lọc 3 nhóm.');
+    };
+
+    document.getElementById('s1-sel-filtered-btn').onclick = () => {
+      if (!requirePerm('manage_master_teachers')) return;
+      const vis = getFilteredMasterTeachers();
+      const nextSet = getSelectedIdSet();
+      vis.forEach((t) => nextSet.add(t.id));
+      setSelectedIdSet(nextSet);
+      refreshTableInPlace();
+      toast(`Đã chọn thêm ${vis.length} giáo viên theo bộ lọc hiện tại.`);
+    };
+
+    document.getElementById('s1-unsel-filtered-btn').onclick = () => {
+      if (!requirePerm('manage_master_teachers')) return;
+      const vis = getFilteredMasterTeachers();
+      const nextSet = getSelectedIdSet();
+      vis.forEach((t) => nextSet.delete(t.id));
+      setSelectedIdSet(nextSet);
+      refreshTableInPlace();
+      toast(`Đã bỏ chọn ${vis.length} giáo viên theo bộ lọc hiện tại.`);
     };
 
     document.getElementById('s1-search').oninput = (e) => {
@@ -451,6 +657,7 @@ export function createSmartController(bridge) {
     bindFilter('s1-f-cat', (v) => (fCategory = v));
     bindFilter('s1-f-health', (v) => (fHealth = v));
     bindFilter('s1-f-prio', (v) => (fPrioRoom = v));
+    bindFilter('s1-f-sel', (v) => (fSelected = v));
     bindFilter('s1-sort', (v) => (tSortBy = v));
 
     document.getElementById('s1-add-gv').onclick = () => {
@@ -542,8 +749,18 @@ export function createSmartController(bridge) {
           box.querySelector('#m-cancel').onclick = close;
           box.querySelector('#m-apply').onclick = () => {
             const strategy = box.querySelector('#imp-strategy').value;
+            const prevIds = new Set(masterDb.teachers.map((x) => x.id));
             const res = mergeMasterRoster(masterDb, parsed.rows, strategy);
             masterDb = res.db;
+            if (strategy === 'replace_all') {
+              smartExam.selectedTeacherIds = null;
+            } else if (Array.isArray(smartExam.selectedTeacherIds)) {
+              const selSet = new Set(smartExam.selectedTeacherIds);
+              masterDb.teachers.forEach((t) => {
+                if (!prevIds.has(t.id)) selSet.add(t.id);
+              });
+              smartExam.selectedTeacherIds = masterDb.teachers.filter((t) => selSet.has(t.id)).map((t) => t.id);
+            }
             logAndSave('Nhập DS giáo viên gốc', `File ${file.name}: +${res.added} mới, ~${res.updated} cập nhật, tổng ${masterDb.teachers.length} GV`);
             close();
             render();
@@ -637,6 +854,9 @@ export function createSmartController(bridge) {
             toast('Đã cập nhật thông tin giáo viên.');
           } else {
             masterDb.teachers.push(payload);
+            if (Array.isArray(smartExam.selectedTeacherIds)) {
+              smartExam.selectedTeacherIds.push(payload.id);
+            }
             logAndSave('Thêm GV gốc', `${payload.code} - ${formatFullName(payload.ho, payload.ten)}`);
             toast(`Đã thêm ${formatFullName(payload.ho, payload.ten)} (${payload.code}).`);
           }
@@ -1582,11 +1802,13 @@ export function createSmartController(bridge) {
 
     const canEdit = canPerform(smartMeta, 'run_filter', smartExam);
     const fc = smartExam.filterConfig;
+    const activeTeachers = getSelectedMasterTeachers();
+    const excludedAtStep1 = masterDb.teachers.length - activeTeachers.length;
     const matchRes = smartExam.matrixData
-      ? matchMatrixToMaster(smartExam.matrixData, masterDb.teachers, smartExam.manualMatchOverrides)
+      ? matchMatrixToMaster(smartExam.matrixData, activeTeachers, smartExam.manualMatchOverrides, masterDb.teachers)
       : null;
     const leaveMatchRes = smartExam.leaveData
-      ? matchMatrixToMaster(smartExam.leaveData, masterDb.teachers, smartExam.leaveMatchOverrides || {})
+      ? matchMatrixToMaster(smartExam.leaveData, activeTeachers, smartExam.leaveMatchOverrides || {}, masterDb.teachers)
       : null;
     const fRes = smartExam.filterResult;
     const confirmedShifts = smartExam.shifts.filter((s) => s.confirmed);
@@ -1595,6 +1817,15 @@ export function createSmartController(bridge) {
     }
 
     main.innerHTML = `
+      <div class="alert-box ${activeTeachers.length === 0 ? 'danger' : 'info'}" style="margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+        <span>
+          👥 Nguồn giáo viên đã tích chọn từ Bước 1 đưa sang Ma trận &amp; Lọc 3 nhóm:
+          <strong>${activeTeachers.length} / ${masterDb.teachers.length}</strong> giáo viên
+          ${excludedAtStep1 > 0 ? `<span style="color:#475569">(đã loại trừ <strong>${excludedAtStep1}</strong> GV không được chọn)</span>` : '(đang chọn toàn trường)'}.
+        </span>
+        <button class="btn btn-xs btn-outline" id="s4-back-step1">✏️ Đổi danh sách GV chọn ở Bước 1</button>
+      </div>
+
       <div class="card">
         <div class="card-header">
           <div>
@@ -1640,7 +1871,8 @@ export function createSmartController(bridge) {
             ? `
           <div style="margin-top:12px">
             <div class="kpi-grid">
-              <div class="kpi-card ok"><div class="kpi-label">Khớp chính xác GV gốc</div><div class="kpi-val">${matchRes.stats.matchedCount} / ${matchRes.stats.totalMatrixRows}</div></div>
+              <div class="kpi-card ok"><div class="kpi-label">Khớp chính xác GV đã chọn</div><div class="kpi-val">${matchRes.stats.matchedCount} / ${matchRes.stats.totalMatrixRows}</div></div>
+              ${matchRes.stats.excludedCount ? `<div class="kpi-card"><div class="kpi-label">Bỏ qua (chưa chọn ở B1)</div><div class="kpi-val">${matchRes.stats.excludedCount}</div></div>` : ''}
               <div class="kpi-card ${matchRes.stats.ambiguousCount ? 'warn' : 'ok'}"><div class="kpi-label">Trùng tên cần chọn</div><div class="kpi-val">${matchRes.stats.ambiguousCount}</div></div>
               <div class="kpi-card ${matchRes.stats.unmatchedCount ? 'err' : 'ok'}"><div class="kpi-label">Chưa khớp (Cảnh báo)</div><div class="kpi-val">${matchRes.stats.unmatchedCount}</div></div>
             </div>
@@ -1668,6 +1900,13 @@ export function createSmartController(bridge) {
           </div>
         </div>
 
+        <div style="margin-bottom:10px">
+          <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:#334155;cursor:pointer">
+            <input type="checkbox" id="s4-leave-whole-day" ${smartExam.leaveExcludeWholeDay ? 'checked' : ''} ${canEdit ? '' : 'disabled'} />
+            Loại nghỉ <strong>cả ngày</strong> (Sáng + Chiều) nếu GV có đánh dấu <code>x</code> ở bất kỳ buổi nào trong ngày đó
+          </label>
+        </div>
+
         <div class="dropzone" id="s4-leave-dropzone">
           <div class="dropzone-title">📥 Upload file Excel <code>Danh_Sach_GV_Nghi_Coi_Thi.xlsx</code> hoặc CSV</div>
           <div class="dropzone-sub">
@@ -1689,7 +1928,7 @@ export function createSmartController(bridge) {
             <h2 class="card-title">Cấu hình Nhu cầu Giám thị &amp; Chạy Bộ lọc 3 Nhóm</h2>
             <p class="card-desc"><code>Tổng giám thị cần = Số phòng × Số GT/phòng + Số GT dự phòng + Bổ sung</code> · Quy tắc TG: <strong>${fc.minTgPeriods} ≤ số tiết ≤ ${fc.maxTgPeriods}</strong></p>
           </div>
-          <button class="btn btn-primary" id="s4-run-filter" ${canEdit && masterDb.teachers.length > 0 ? '' : 'disabled'}>⚡ Chạy Lọc Giám thị Thông minh</button>
+          <button class="btn btn-primary" id="s4-run-filter" ${canEdit && activeTeachers.length > 0 ? '' : 'disabled'}>⚡ Chạy Lọc Giám thị Thông minh (${activeTeachers.length} GV)</button>
         </div>
         <div class="form-grid">
           <div class="field"><label>Số Giám thị / phòng</label><input type="number" min="1" max="4" id="s4-cfg-ppr" value="${fc.proctorsPerRoom}" ${canEdit ? '' : 'disabled'} /></div>
@@ -1708,6 +1947,14 @@ export function createSmartController(bridge) {
         <button class="btn btn-primary" id="s4-next">Tiếp theo: Bước 5 — Đề xuất Phân công &amp; Chốt →</button>
       </div>
     `;
+
+    const backS1Btn = document.getElementById('s4-back-step1');
+    if (backS1Btn) {
+      backS1Btn.onclick = () => {
+        smartStep = 1;
+        render();
+      };
+    }
 
     // Matrix upload & templates
     const dz = document.getElementById('s4-dropzone');
@@ -1733,7 +1980,7 @@ export function createSmartController(bridge) {
 
     document.getElementById('s4-create-mx').onclick = () => {
       if (!requirePerm('run_filter')) return;
-      smartExam.matrixData = createCustomMatrixData(['T2', 'T3', 'T4', 'T5', 'T6', 'T7'], ['Sáng', 'Chiều', 'Tối'], masterDb.teachers, `Ma trận ${smartExam.examInfo.examName || 'mới'}`);
+      smartExam.matrixData = createCustomMatrixData(['T2', 'T3', 'T4', 'T5', 'T6', 'T7'], ['Sáng', 'Chiều', 'Tối'], activeTeachers, `Ma trận ${smartExam.examInfo.examName || 'mới'}`);
       smartExam.manualMatchOverrides = {};
       showMatrixEditor = true;
       logAndSave('Tạo ma trận mới', `${smartExam.matrixData.rows.length} dòng GV`);
@@ -1850,6 +2097,22 @@ export function createSmartController(bridge) {
     bindCfg('s4-cfg-note', 'customRuleNote', false);
 
     // Leave schedule handlers
+    const lvWholeDay = document.getElementById('s4-leave-whole-day');
+    if (lvWholeDay) {
+      lvWholeDay.onchange = () => {
+        if (!requirePerm('run_filter')) return;
+        smartExam.leaveExcludeWholeDay = Boolean(lvWholeDay.checked);
+        syncFilterAndPurgeAssignment();
+        persistAll();
+        render();
+        toast(
+          smartExam.leaveExcludeWholeDay
+            ? 'Đã bật chế độ nghỉ cả ngày (loại cả Sáng & Chiều nếu có dấu x trong ngày).'
+            : 'Đã chuyển về chế độ nghỉ theo đúng buổi (Sáng / Chiều).'
+        );
+      };
+    }
+
     const lvDz = document.getElementById('s4-leave-dropzone');
     const lvFi = document.getElementById('s4-leave-file');
     lvDz.onclick = () => {
@@ -1883,6 +2146,7 @@ export function createSmartController(bridge) {
         if (!requirePerm('run_filter')) return;
         smartExam.leaveData = null;
         smartExam.leaveMatchOverrides = {};
+        syncFilterAndPurgeAssignment();
         logAndSave('Xoá DS giáo viên nghỉ coi thi', smartExam.examInfo.examName);
         render();
         toast('Đã xoá danh sách GV nghỉ coi thi.');
@@ -1895,6 +2159,7 @@ export function createSmartController(bridge) {
         if (!smartExam.leaveMatchOverrides) smartExam.leaveMatchOverrides = {};
         if (sel.value) smartExam.leaveMatchOverrides[sel.dataset.ridx] = sel.value;
         else delete smartExam.leaveMatchOverrides[sel.dataset.ridx];
+        syncFilterAndPurgeAssignment();
         persistAll();
         render();
       };
@@ -1907,29 +2172,32 @@ export function createSmartController(bridge) {
         if (!r) return;
         if (chk.checked) r.leaveByCol[chk.dataset.ckey] = true;
         else delete r.leaveByCol[chk.dataset.ckey];
-        saveSmartExam(smartExam);
-        if (bridge.onSmartStateMutated) bridge.onSmartStateMutated();
+        syncFilterAndPurgeAssignment();
+        persistAll();
+        render();
       };
     });
 
     document.getElementById('s4-run-filter').onclick = () => {
       if (!requirePerm('run_filter')) return;
+      const effCfg = getEffectiveFilterConfig();
       const mRes = smartExam.matrixData
-        ? matchMatrixToMaster(smartExam.matrixData, masterDb.teachers, smartExam.manualMatchOverrides)
+        ? matchMatrixToMaster(smartExam.matrixData, activeTeachers, smartExam.manualMatchOverrides, masterDb.teachers)
         : null;
       const lvRes = smartExam.leaveData
-        ? matchMatrixToMaster(smartExam.leaveData, masterDb.teachers, smartExam.leaveMatchOverrides || {})
+        ? matchMatrixToMaster(smartExam.leaveData, activeTeachers, smartExam.leaveMatchOverrides || {}, masterDb.teachers)
         : null;
       smartExam.filterResult = runSmartFilter(
         smartExam.shifts,
-        masterDb.teachers,
+        activeTeachers,
         smartExam.matrixData,
         mRes,
-        smartExam.filterConfig,
+        effCfg,
         smartExam.leaveData,
         lvRes
       );
-      logAndSave('Chạy Lọc Giám thị Thông minh', `${smartExam.filterResult.shiftCount} ca · thiếu ${smartExam.filterResult.totalShortage}`);
+      syncFilterAndPurgeAssignment();
+      logAndSave('Chạy Lọc Giám thị Thông minh', `${smartExam.filterResult.shiftCount} ca · ${activeTeachers.length} GV chọn · thiếu ${smartExam.filterResult.totalShortage}`);
       render();
       if (smartExam.filterResult.totalShortage > 0) {
         toast('Đã lọc xong — có ca bị thiếu giám thị, xem đề xuất bổ sung (không tự đưa GV ngoài ĐK).', 'warn');
@@ -1968,10 +2236,11 @@ export function createSmartController(bridge) {
       const mx = await importShiftMatrixXlsx(buf, file.name);
       smartExam.matrixData = mx;
       smartExam.manualMatchOverrides = {};
-      const mRes = matchMatrixToMaster(mx, masterDb.teachers, {});
+      const activeTeachers = getSelectedMasterTeachers();
+      const mRes = matchMatrixToMaster(mx, activeTeachers, {}, masterDb.teachers);
       logAndSave(
         'Nhập Ma trận ca gác thi',
-        `File ${file.name}: ${mx.rows.length} dòng × ${mx.columns.length} ca · Khớp ${mRes.stats.matchedCount}/${mx.rows.length}, Chưa khớp ${mRes.stats.unmatchedCount}`
+        `File ${file.name}: ${mx.rows.length} dòng × ${mx.columns.length} ca · Khớp ${mRes.stats.matchedCount}/${mx.rows.length}, Bỏ qua chưa chọn ${mRes.stats.excludedCount}, Chưa khớp ${mRes.stats.unmatchedCount}`
       );
       render();
       if (mRes.stats.unmatchedCount > 0 || mRes.stats.ambiguousCount > 0) {
@@ -1980,7 +2249,10 @@ export function createSmartController(bridge) {
           'warn'
         );
       } else {
-        toast(`Đã nạp ma trận "${file.name}" — đối chiếu khớp 100% (${mRes.stats.matchedCount}/${mx.rows.length} GV)!`, 'ok');
+        toast(
+          `Đã nạp ma trận "${file.name}" — đối chiếu khớp ${mRes.stats.matchedCount} GV đã chọn${mRes.stats.excludedCount ? ` (bỏ qua ${mRes.stats.excludedCount} GV chưa chọn ở Bước 1)` : ''}!`,
+          'ok'
+        );
       }
     } catch (err) {
       console.error(err);
@@ -1995,7 +2267,9 @@ export function createSmartController(bridge) {
       const lv = await importLeaveScheduleXlsx(buf, file.name);
       smartExam.leaveData = lv;
       smartExam.leaveMatchOverrides = {};
-      const mRes = matchMatrixToMaster(lv, masterDb.teachers, {});
+      const activeTeachers = getSelectedMasterTeachers();
+      const mRes = matchMatrixToMaster(lv, activeTeachers, {}, masterDb.teachers);
+      syncFilterAndPurgeAssignment();
       logAndSave(
         'Nhập DS GV nghỉ coi thi',
         `File ${file.name}: ${lv.rows.length} GV × ${lv.columns.length} ca · Khớp ${mRes.stats.matchedCount}/${lv.rows.length}`
@@ -2004,7 +2278,7 @@ export function createSmartController(bridge) {
       if (mRes.stats.unmatchedCount > 0 || mRes.stats.ambiguousCount > 0) {
         toast(`Đã nạp DS nghỉ (${lv.rows.length} GV). Có ${mRes.stats.unmatchedCount + mRes.stats.ambiguousCount} dòng cần kiểm tra khớp tên.`, 'warn');
       } else {
-        toast(`Đã nạp & đối chiếu khớp 100% (${mRes.stats.matchedCount}/${lv.rows.length} GV nghỉ coi thi)! Bấm "Chạy Lọc" để áp dụng.`, 'ok');
+        toast(`Đã nạp & áp dụng DS nghỉ (${mRes.stats.matchedCount}/${lv.rows.length} GV khớp)!`, 'ok');
       }
     } catch (err) {
       console.error(err);
@@ -2272,8 +2546,14 @@ export function createSmartController(bridge) {
       activeAssignShiftId = confirmedShifts[0]?.id || null;
     }
 
+    const activeTeachers = getSelectedMasterTeachers();
+    const effCfg = getEffectiveFilterConfig();
+    const lvRes = smartExam.leaveData
+      ? matchMatrixToMaster(smartExam.leaveData, activeTeachers, smartExam.leaveMatchOverrides || {}, masterDb.teachers)
+      : null;
+
     const audit = smartExam.assignment
-      ? auditSmartAssignment(smartExam.shifts, smartExam.assignment, smartExam.filterResult, masterDb.teachers, smartExam.filterConfig)
+      ? auditSmartAssignment(smartExam.shifts, smartExam.assignment, smartExam.filterResult, activeTeachers, effCfg, smartExam.leaveData, lvRes)
       : null;
 
     main.innerHTML = `
@@ -2333,10 +2613,34 @@ export function createSmartController(bridge) {
 
     document.getElementById('s5-propose').onclick = () => {
       if (!requirePerm('edit_assignment')) return;
-      smartExam.assignment = proposeSmartAssignment(smartExam.shifts, smartExam.filterResult, masterDb.teachers, smartExam.filterConfig, Date.now() & 0xffff);
-      logAndSave('Đề xuất phân công tự động', `${confirmedShifts.length} ca thi`);
+      // Always refresh filterResult with latest Step 1 selection & Step 4 leave data before proposing
+      const mResNow = smartExam.matrixData
+        ? matchMatrixToMaster(smartExam.matrixData, activeTeachers, smartExam.manualMatchOverrides || {}, masterDb.teachers)
+        : null;
+      const lvResNow = smartExam.leaveData
+        ? matchMatrixToMaster(smartExam.leaveData, activeTeachers, smartExam.leaveMatchOverrides || {}, masterDb.teachers)
+        : null;
+      smartExam.filterResult = runSmartFilter(
+        smartExam.shifts,
+        activeTeachers,
+        smartExam.matrixData,
+        mResNow,
+        effCfg,
+        smartExam.leaveData,
+        lvResNow
+      );
+      smartExam.assignment = proposeSmartAssignment(
+        smartExam.shifts,
+        smartExam.filterResult,
+        activeTeachers,
+        effCfg,
+        Date.now() & 0xffff,
+        smartExam.leaveData,
+        lvResNow
+      );
+      logAndSave('Đề xuất phân công tự động', `${confirmedShifts.length} ca thi · ${activeTeachers.length} GV chọn`);
       render();
-      toast('Đã tạo đề xuất phân công từ danh sách giám thị đủ điều kiện.');
+      toast('Đã tạo đề xuất phân công từ danh sách giám thị được chọn & đủ điều kiện.');
     };
 
     document.getElementById('s5-save-draft').onclick = () => {
@@ -2362,7 +2666,7 @@ export function createSmartController(bridge) {
           box.querySelector('#m-save').onclick = () => {
             const name = box.querySelector('#plan-name-inp').value.trim() || `Phương án ${smartExam.plans.length + 1}`;
             const note = box.querySelector('#plan-note-inp').value.trim();
-            const curAudit = auditSmartAssignment(smartExam.shifts, smartExam.assignment, smartExam.filterResult, masterDb.teachers, smartExam.filterConfig);
+            const curAudit = auditSmartAssignment(smartExam.shifts, smartExam.assignment, smartExam.filterResult, activeTeachers, effCfg, smartExam.leaveData, lvRes);
             smartExam.plans.push({
               id: nextId('plan'),
               name,
@@ -2936,7 +3240,12 @@ export function createSmartController(bridge) {
   // S6: XUẤT 5 FILE QUYẾT ĐỊNH (1A/1B/2/3/4), DASHBOARD & 8 BÁO CÁO MỞ RỘNG
   // ==========================================================================
   function renderStep6(main) {
-    const audit = auditSmartAssignment(smartExam.shifts, smartExam.assignment, smartExam.filterResult, masterDb.teachers, smartExam.filterConfig);
+    const activeTeachers = getSelectedMasterTeachers();
+    const effCfg = getEffectiveFilterConfig();
+    const lvRes = smartExam.leaveData
+      ? matchMatrixToMaster(smartExam.leaveData, activeTeachers, smartExam.leaveMatchOverrides || {}, masterDb.teachers)
+      : null;
+    const audit = auditSmartAssignment(smartExam.shifts, smartExam.assignment, smartExam.filterResult, activeTeachers, effCfg, smartExam.leaveData, lvRes);
     const k = audit.kpis;
     const catMax = Math.max(1, audit.categoryShiftCounts.VP_NV, audit.categoryShiftCounts.BC, audit.categoryShiftCounts.TG);
     const topWorkload = audit.workloadList.slice(0, 15);
@@ -2996,7 +3305,7 @@ export function createSmartController(bridge) {
         : '';
 
     const smartReportPreviewHtml =
-      step6SubTab === 'reports8' ? renderSmartReportPrintHtml(selectedReportId, smartExam, masterDb.teachers) : '';
+      step6SubTab === 'reports8' ? renderSmartReportPrintHtml(selectedReportId, smartExam, activeTeachers) : '';
 
     const lookupQ = normalizeViName(teacherLookupQuery);
     const lookupMatches = lookupQ
@@ -3313,14 +3622,14 @@ export function createSmartController(bridge) {
       main.querySelectorAll('.s6-dl-btn').forEach((b) => {
         b.onclick = async () => {
           const rid = b.dataset.rid;
-          const bytes = await buildSingleSmartReportXlsx(rid, smartExam, masterDb.teachers);
+          const bytes = await buildSingleSmartReportXlsx(rid, smartExam, activeTeachers);
           downloadBlob(bytes, `BaoCao_${rid}.xlsx`);
           toast(`Đã xuất file Excel: BaoCao_${rid}.xlsx`);
         };
       });
 
       document.getElementById('s6-dl-zip').onclick = async () => {
-        const zipBytes = await buildSmartReportsZip(smartExam, masterDb.teachers);
+        const zipBytes = await buildSmartReportsZip(smartExam, activeTeachers);
         downloadBlob(zipBytes, 'Tron_Bo_8_Bao_Cao_Smart.zip', 'application/zip');
         toast('Đã tải trọn bộ 8 báo cáo Excel (.zip)!');
       };

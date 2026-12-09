@@ -725,11 +725,12 @@ export async function exportMatrixTemplateXlsx(matrixData) {
 // ============================================================================
 function normalizeDateToken(raw) {
   const s = String(raw || '').trim();
-  const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (!s) return '';
+  const iso = s.match(/(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})/);
   if (iso) {
     return `${String(parseInt(iso[3], 10)).padStart(2, '0')}/${String(parseInt(iso[2], 10)).padStart(2, '0')}/${iso[1]}`;
   }
-  const m = s.match(/^(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?$/);
+  const m = s.match(/(\d{1,2})[\/\-\.](\d{1,2})(?:[\/\-\.](\d{2,4}))?/);
   if (!m) return '';
   const d = String(parseInt(m[1], 10)).padStart(2, '0');
   const mo = String(parseInt(m[2], 10)).padStart(2, '0');
@@ -740,20 +741,36 @@ function normalizeDateToken(raw) {
 function parseLeaveHeaderCell(topText, subText = '') {
   const combined = `${topText || ''} ${subText || ''}`.normalize('NFC').replace(/\s+/g, ' ').trim();
   if (!combined) return null;
-  const dateM = combined.match(/(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)/);
-  const date = dateM ? normalizeDateToken(dateM[1]) : '';
+  const date = normalizeDateToken(combined);
   const parsed = parseShiftColumnLabel(combined);
-  if (!parsed) return null;
-  const colKey = date ? `${date}|${parsed.periodOfDay}` : parsed.key;
-  const label = date ? `${parsed.weekday} (${date}) - ${parsed.periodOfDay}` : `${parsed.weekday} - ${parsed.periodOfDay}`;
-  return {
-    colKey,
-    key: parsed.key,
-    date,
-    weekday: parsed.weekday,
-    periodOfDay: parsed.periodOfDay,
-    label,
-  };
+  if (parsed) {
+    const colKey = date ? `${date}|${parsed.periodOfDay}` : parsed.key;
+    const label = date ? `${parsed.weekday} (${date}) - ${parsed.periodOfDay}` : `${parsed.weekday} - ${parsed.periodOfDay}`;
+    return {
+      colKey,
+      key: parsed.key,
+      date,
+      weekday: parsed.weekday,
+      periodOfDay: parsed.periodOfDay,
+      label,
+    };
+  }
+  // Support whole-day leave columns (weekday or date without Sáng/Chiều sub-header)
+  const wd = normalizeWeekdayToken(combined);
+  const wdCode = weekdayShortCode(wd);
+  if (date || ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'].includes(wdCode)) {
+    const colKey = date ? `${date}|ALL` : `${wdCode}|ALL`;
+    const label = date ? `${wd || ''} (${date}) - Cả ngày`.trim() : `${wd} - Cả ngày`;
+    return {
+      colKey,
+      key: `${wdCode} - ALL`,
+      date,
+      weekday: wd,
+      periodOfDay: 'ALL',
+      label,
+    };
+  }
+  return null;
 }
 
 export function parseLeaveScheduleFromSheet(sheet) {
@@ -992,19 +1009,41 @@ function datesMatch(d1, d2) {
   return Boolean(p1 && p1 === p2 && (d1.split('/').length < 3 || d2.split('/').length < 3));
 }
 
-export function isTeacherOnLeaveForShift(teacherId, shift, leaveData = null, leaveMatchResult = null) {
+export function isTeacherOnLeaveForShift(teacherId, shift, leaveData = null, leaveMatchResult = null, options = {}) {
   if (!leaveData || !leaveMatchResult || !teacherId || !shift) return { onLeave: false };
   const hit = leaveMatchResult.byMasterId?.get(teacherId);
   if (!hit) return { onLeave: false };
   const leaveMap = hit.matrixRow?.leaveByCol || {};
   const shiftDate = normalizeDateToken(shift.date);
+  const shiftWd = normalizeWeekdayToken(shift.weekday);
   const shiftPeriod = normalizePeriodOfDay(shift.periodOfDay);
-  const shiftKey = canonicalShiftKey(shift.weekday, shiftPeriod);
+  const shiftKey = canonicalShiftKey(shiftWd, shiftPeriod);
+  const excludeWholeDay = Boolean(options.excludeWholeDay);
+
+  // Determine whether leaveData's dates overlap with the exam's dates at all.
+  // If ZERO leave column dates match ANY shift date (e.g. template week reused for a different exam week),
+  // fall back to matching by weekday + period so leave marks are never silently dropped.
+  let hasAnyDateOverlap = true;
+  if (Array.isArray(options.allShifts) && options.allShifts.length > 0) {
+    const shiftDates = options.allShifts.map((s) => normalizeDateToken(s.date)).filter(Boolean);
+    const colDates = (leaveData.columns || []).map((c) => normalizeDateToken(c.date)).filter(Boolean);
+    if (shiftDates.length > 0 && colDates.length > 0) {
+      hasAnyDateOverlap = colDates.some((cd) => shiftDates.some((sd) => datesMatch(cd, sd)));
+    }
+  }
 
   for (const col of leaveData.columns || []) {
     if (!leaveMap[col.colKey]) continue;
-    if (shiftDate && col.date) {
-      if (datesMatch(col.date, shiftDate) && col.periodOfDay === shiftPeriod) {
+    const colDate = normalizeDateToken(col.date);
+    const colWd = normalizeWeekdayToken(col.weekday);
+    const periodMatches = excludeWholeDay || col.periodOfDay === 'ALL' || col.periodOfDay === shiftPeriod;
+
+    if (shiftDate && colDate && hasAnyDateOverlap) {
+      if (datesMatch(colDate, shiftDate) && periodMatches) {
+        return { onLeave: true, col };
+      }
+    } else if (excludeWholeDay || col.periodOfDay === 'ALL') {
+      if (colWd && shiftWd && colWd === shiftWd) {
         return { onLeave: true, col };
       }
     } else if (col.key === shiftKey) {
@@ -1017,10 +1056,11 @@ export function isTeacherOnLeaveForShift(teacherId, shift, leaveData = null, lea
 // ============================================================================
 // 3. TEACHER MATCHING BETWEEN MASTER ROSTER & MATRIX / LEAVE LIST
 // ============================================================================
-export function matchMatrixToMaster(matrixData, masterTeachers = [], manualOverrides = {}) {
+export function matchMatrixToMaster(matrixData, masterTeachers = [], manualOverrides = {}, allMasterTeachers = null) {
   const rows = matrixData?.rows || [];
   const masterById = new Map(masterTeachers.map((t) => [t.id, t]));
   const masterByName = new Map();
+  const allMasterByName = new Map();
 
   masterTeachers.forEach((t) => {
     const key = normalizeViName(formatFullName(t.ho, t.ten));
@@ -1028,18 +1068,42 @@ export function matchMatrixToMaster(matrixData, masterTeachers = [], manualOverr
     masterByName.get(key).push(t);
   });
 
+  if (Array.isArray(allMasterTeachers)) {
+    allMasterTeachers.forEach((t) => {
+      const key = normalizeViName(formatFullName(t.ho, t.ten));
+      if (!allMasterByName.has(key)) allMasterByName.set(key, []);
+      allMasterByName.get(key).push(t);
+    });
+  }
+
   const matched = [];
   const ambiguous = [];
   const unmatched = [];
+  const excludedBySelection = [];
   const byMasterId = new Map();
+
+  const registerMatch = (mt, row, item) => {
+    matched.push(item);
+    const existing = byMasterId.get(mt.id);
+    if (existing && row.leaveByCol) {
+      // Merge leave marks if the same teacher appears in multiple rows of a leave roster
+      existing.matrixRow = {
+        ...existing.matrixRow,
+        leaveByCol: {
+          ...(existing.matrixRow?.leaveByCol || {}),
+          ...(row.leaveByCol || {}),
+        },
+      };
+    } else {
+      byMasterId.set(mt.id, item);
+    }
+  };
 
   rows.forEach((row) => {
     const overrideId = manualOverrides[row.rowIdx];
     if (overrideId && masterById.has(overrideId)) {
       const mt = masterById.get(overrideId);
-      const item = { matrixRow: row, masterTeacher: mt, matchType: 'manual' };
-      matched.push(item);
-      byMasterId.set(mt.id, item);
+      registerMatch(mt, row, { matrixRow: row, masterTeacher: mt, matchType: 'manual' });
       return;
     }
 
@@ -1047,9 +1111,16 @@ export function matchMatrixToMaster(matrixData, masterTeachers = [], manualOverr
     const candidates = masterByName.get(nameKey) || [];
 
     if (candidates.length === 0) {
+      if (Array.isArray(allMasterTeachers) && (allMasterByName.get(nameKey) || []).length > 0) {
+        excludedBySelection.push({
+          matrixRow: row,
+          reason: 'Giáo viên không được tích chọn tham gia ở Bước 1',
+        });
+        return;
+      }
       unmatched.push({
         matrixRow: row,
-        reason: 'Không tìm thấy họ tên khớp trong Danh sách giáo viên gốc',
+        reason: 'Không tìm thấy họ tên khớp trong Danh sách giáo viên đã chọn',
       });
       return;
     }
@@ -1057,14 +1128,12 @@ export function matchMatrixToMaster(matrixData, masterTeachers = [], manualOverr
     if (candidates.length === 1) {
       const mt = candidates[0];
       const sameSubj = !row.subject || subjectsCompatible(row.subject, mt.subject);
-      const item = {
+      registerMatch(mt, row, {
         matrixRow: row,
         masterTeacher: mt,
         matchType: sameSubj ? 'exact' : 'name_subject_note',
         subjectDiff: !sameSubj,
-      };
-      matched.push(item);
-      byMasterId.set(mt.id, item);
+      });
       return;
     }
 
@@ -1072,16 +1141,14 @@ export function matchMatrixToMaster(matrixData, masterTeachers = [], manualOverr
     const subjHits = candidates.filter((c) => row.subject && subjectsCompatible(row.subject, c.subject));
     if (subjHits.length === 1) {
       const mt = subjHits[0];
-      const item = { matrixRow: row, masterTeacher: mt, matchType: 'disambiguated_by_subject' };
-      matched.push(item);
-      byMasterId.set(mt.id, item);
+      registerMatch(mt, row, { matrixRow: row, masterTeacher: mt, matchType: 'disambiguated_by_subject' });
       return;
     }
 
     ambiguous.push({
       matrixRow: row,
       candidates,
-      reason: `Có ${candidates.length} giáo viên trùng tên "${row.fullName}" trong CSDL gốc`,
+      reason: `Có ${candidates.length} giáo viên trùng tên "${row.fullName}" trong danh sách đã chọn`,
     });
   });
 
@@ -1089,12 +1156,14 @@ export function matchMatrixToMaster(matrixData, masterTeachers = [], manualOverr
     matched,
     ambiguous,
     unmatched,
+    excludedBySelection,
     byMasterId,
     stats: {
       totalMatrixRows: rows.length,
       matchedCount: matched.length,
       ambiguousCount: ambiguous.length,
       unmatchedCount: unmatched.length,
+      excludedCount: excludedBySelection.length,
     },
   };
 }
@@ -1149,7 +1218,10 @@ export function runSmartFilter(
 
     masterTeachers.forEach((t) => {
       // Priority 0: Exclude teachers registered on leave (Nghỉ coi thi) for this shift
-      const leaveCheck = isTeacherOnLeaveForShift(t.id, sess, leaveData, leaveMatch);
+      const leaveCheck = isTeacherOnLeaveForShift(t.id, sess, leaveData, leaveMatch, {
+        allShifts: confirmedShifts,
+        excludeWholeDay: Boolean(filterConfig.leaveExcludeWholeDay),
+      });
       if (leaveCheck.onLeave) {
         onLeaveCount++;
         const tierCode =
@@ -1353,7 +1425,15 @@ function getSessionGroupMeta(sess) {
   return { key, label };
 }
 
-export function proposeSmartAssignment(shifts = [], filterResult = null, masterTeachers = [], filterConfig = {}, seed = 1001) {
+export function proposeSmartAssignment(
+  shifts = [],
+  filterResult = null,
+  masterTeachers = [],
+  filterConfig = {},
+  seed = 1001,
+  leaveData = null,
+  leaveMatchResult = null
+) {
   if (!filterResult || !filterResult.perShift) {
     throw new Error('Cần chạy Lọc Giám thị Thông minh trước khi đề xuất phân công.');
   }
@@ -1361,6 +1441,13 @@ export function proposeSmartAssignment(shifts = [], filterResult = null, masterT
   const proctorsPerRoom = Math.max(1, Number(filterConfig.proctorsPerRoom) || 2);
   const reserveCount = Math.max(0, Number(filterConfig.reserveCount) || 0);
   const confirmedShifts = shifts.filter((s) => s.confirmed && filterResult.perShift[s.id]);
+  const leaveMatch = leaveMatchResult || (leaveData ? matchMatrixToMaster(leaveData, masterTeachers) : null);
+  const leaveOpts = {
+    allShifts: confirmedShifts,
+    excludeWholeDay: Boolean(filterConfig.leaveExcludeWholeDay),
+  };
+  const isOnLeaveFor = (tId, sess) =>
+    Boolean(leaveData && leaveMatch && isTeacherOnLeaveForShift(tId, sess, leaveData, leaveMatch, leaveOpts).onLeave);
 
   // Group shifts by Exam Session ("Buổi thi": same Date/Weekday + Sáng/Chiều/Tối).
   // Mandatory business rule: any proctor chosen for a session MUST proctor ALL subjects in that session,
@@ -1399,16 +1486,18 @@ export function proposeSmartAssignment(shifts = [], filterResult = null, masterT
     );
 
     // Intersection of eligible room proctors across ALL subjects in this session
-    const firstF = filterResult.perShift[grpShifts[0].id];
+    // (hard-excluding anyone marked on leave in ANY subject of this session)
     const perShiftEligibleMaps = grpShifts.map((s) => {
       const m = new Map();
-      (filterResult.perShift[s.id]?.eligibleForRooms || []).forEach((e) => m.set(e.teacherId, e));
+      (filterResult.perShift[s.id]?.eligibleForRooms || []).forEach((e) => {
+        if (!isOnLeaveFor(e.teacherId, s)) m.set(e.teacherId, e);
+      });
       return m;
     });
 
     const fullSessionCandidates = [];
     perShiftEligibleMaps[0].forEach((entry, tId) => {
-      if (perShiftEligibleMaps.every((m) => m.has(tId))) {
+      if (perShiftEligibleMaps.every((m) => m.has(tId)) && !grpShifts.some((s) => isOnLeaveFor(tId, s))) {
         fullSessionCandidates.push({
           ...entry,
           jitter: rng() * 0.25,
@@ -1443,17 +1532,21 @@ export function proposeSmartAssignment(shifts = [], filterResult = null, masterT
       const neededSlots = roomList.length * proctorsPerRoom;
       const examSubjKeys = new Set(parseExamSubjects(sess.subject));
 
-      const vpIds = fShift.group1.filter((e) => e.teacher.role === 'VP').map((e) => e.teacherId);
-      const gsIds = [...fShift.group1, ...fShift.group2].filter((e) => e.teacher.role === 'GS').map((e) => e.teacherId);
+      const vpIds = fShift.group1
+        .filter((e) => e.teacher.role === 'VP' && !isOnLeaveFor(e.teacherId, sess))
+        .map((e) => e.teacherId);
+      const gsIds = [...fShift.group1, ...fShift.group2]
+        .filter((e) => e.teacher.role === 'GS' && !isOnLeaveFor(e.teacherId, sess))
+        .map((e) => e.teacherId);
 
       // Build exact roster for this subject starting from the session's unified core roster
-      const subjectRoster = sessionCoreRoster.slice(0, neededSlots);
+      const subjectRoster = sessionCoreRoster.filter((e) => !isOnLeaveFor(e.teacherId, sess)).slice(0, neededSlots);
       const rosterIds = new Set(subjectRoster.map((e) => e.teacherId));
 
       // Fallback only if fullSessionCandidates had fewer people than neededSlots
       if (subjectRoster.length < neededSlots) {
         const extras = [...(fShift.eligibleForRooms || [])]
-          .filter((e) => !rosterIds.has(e.teacherId))
+          .filter((e) => !rosterIds.has(e.teacherId) && !isOnLeaveFor(e.teacherId, sess))
           .map((e) => ({ ...e, jitter: rng() * 0.25 }))
           .sort(
             (a, b) =>
@@ -1573,12 +1666,25 @@ export function proposeSmartAssignment(shifts = [], filterResult = null, masterT
 // ============================================================================
 // 6. 7-RULE CONFLICT AUDITOR & DASHBOARD METRICS (Sections 5.2 & 7)
 // ============================================================================
-export function auditSmartAssignment(shifts = [], assignment = null, filterResult = null, masterTeachers = [], filterConfig = {}) {
+export function auditSmartAssignment(
+  shifts = [],
+  assignment = null,
+  filterResult = null,
+  masterTeachers = [],
+  filterConfig = {},
+  leaveData = null,
+  leaveMatchResult = null
+) {
   const proctorsPerRoom = Math.max(1, Number(filterConfig.proctorsPerRoom) || 2);
   const reserveCount = Math.max(0, Number(filterConfig.reserveCount) || 0);
   const extraCount = Math.max(0, Number(filterConfig.extraCount) || 0);
   const masterMap = new Map(masterTeachers.map((t) => [t.id, t]));
   const confirmedShifts = shifts.filter((s) => s.confirmed);
+  const leaveMatch = leaveMatchResult || (leaveData ? matchMatrixToMaster(leaveData, masterTeachers) : null);
+  const leaveOpts = {
+    allShifts: confirmedShifts,
+    excludeWholeDay: Boolean(filterConfig.leaveExcludeWholeDay),
+  };
 
   const duplicateInShift = [];
   const twoRoomsSameShift = [];
@@ -1639,7 +1745,18 @@ export function auditSmartAssignment(shifts = [], assignment = null, filterResul
         notInMaster.push({ shiftId: sess.id, shiftLabel, teacherId: tId, place });
         return;
       }
-      if (fShift && !eligibleSet.has(tId)) {
+      const directLeave = leaveData && leaveMatch ? isTeacherOnLeaveForShift(tId, sess, leaveData, leaveMatch, leaveOpts) : { onLeave: false };
+      if (directLeave.onLeave) {
+        ineligibleAssigned.push({
+          shiftId: sess.id,
+          shiftLabel,
+          teacherId: tId,
+          teacherName: formatFullName(mt.ho, mt.ten),
+          place,
+          onLeave: true,
+          reason: `Nghỉ coi thi ca ${directLeave.col?.label || shiftLabel} (theo DS GV nghỉ)`,
+        });
+      } else if (fShift && !eligibleSet.has(tId)) {
         const inelItem = (fShift.ineligible || []).find((x) => x.teacherId === tId);
         ineligibleAssigned.push({
           shiftId: sess.id,

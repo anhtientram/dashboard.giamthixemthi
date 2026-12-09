@@ -299,6 +299,8 @@ export function createEmptySmartExam(appMeta = {}, template = null) {
     },
     shifts: [],
     roomConfigs: {},
+    selectedTeacherIds: null, // null = chọn tất cả GV gốc; Array<string> = chỉ các GV được tích chọn
+    leaveExcludeWholeDay: false,
     shiftsConfirmed: false,
     confirmedAt: null,
     matrixData: null,
@@ -343,6 +345,8 @@ export function loadSmartExam(appMeta = {}) {
           finalized: { ...base.finalized, ...(parsed.finalized || {}) },
           shifts: Array.isArray(parsed.shifts) ? parsed.shifts : [],
           roomConfigs: parsed.roomConfigs && typeof parsed.roomConfigs === 'object' ? parsed.roomConfigs : {},
+          selectedTeacherIds: Array.isArray(parsed.selectedTeacherIds) ? parsed.selectedTeacherIds : null,
+          leaveExcludeWholeDay: Boolean(parsed.leaveExcludeWholeDay),
           plans: Array.isArray(parsed.plans) ? parsed.plans : [],
           adjustments: Array.isArray(parsed.adjustments) ? parsed.adjustments : [],
           manualMatchOverrides: parsed.manualMatchOverrides || {},

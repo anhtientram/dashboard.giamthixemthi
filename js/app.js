@@ -2442,7 +2442,12 @@ function buildOfficialCouncil(smartExam, masterDb) {
   });
   const roomByName = new Map(rooms.map((r) => [r.name, r.id]));
 
-  const teachers = (masterDb.teachers || []).map((mt) => ({
+  const selectedIdSet = Array.isArray(smartExam.selectedTeacherIds)
+    ? new Set(smartExam.selectedTeacherIds)
+    : null;
+  const eligibleMasterList = (masterDb.teachers || []).filter((mt) => !selectedIdSet || selectedIdSet.has(mt.id));
+
+  const teachers = eligibleMasterList.map((mt) => ({
     id: mt.id,
     ho: mt.ho,
     ten: mt.ten,
@@ -2454,6 +2459,23 @@ function buildOfficialCouncil(smartExam, masterDb) {
       .filter(Boolean),
     note: mt.note || '',
   }));
+
+  const leaveData = smartExam.leaveData || null;
+  const leaveMatch = leaveData
+    ? matchMatrixToMaster(leaveData, eligibleMasterList, smartExam.leaveMatchOverrides || {}, masterDb.teachers || [])
+    : null;
+  const leaveOpts = {
+    allShifts: confirmedShifts,
+    excludeWholeDay: Boolean(smartExam.leaveExcludeWholeDay),
+  };
+  const isBlockedOnShift = (tId, sess) => {
+    if (!tId) return true;
+    if (selectedIdSet && !selectedIdSet.has(tId)) return true;
+    if (leaveData && leaveMatch) {
+      return isTeacherOnLeaveForShift(tId, sess, leaveData, leaveMatch, leaveOpts).onLeave;
+    }
+    return false;
+  };
 
   const sessions = confirmedShifts.map((s, idx) => ({
     id: s.id,
@@ -2473,22 +2495,25 @@ function buildOfficialCouncil(smartExam, masterDb) {
   confirmedShifts.forEach((s) => {
     const sAssign = smartExam.assignment?.shifts?.[s.id] || { rooms: {}, reserves: [], vp: [], gs: [] };
     (sAssign.vp || []).forEach((id) => {
-      if (dutyMatrix[id]) dutyMatrix[id][s.id] = 'VP';
+      if (!isBlockedOnShift(id, s) && dutyMatrix[id]) dutyMatrix[id][s.id] = 'VP';
     });
     (sAssign.gs || []).forEach((id) => {
-      if (dutyMatrix[id]) dutyMatrix[id][s.id] = 'GS';
+      if (!isBlockedOnShift(id, s) && dutyMatrix[id]) dutyMatrix[id][s.id] = 'GS';
     });
     const roomsMap = {};
     (s.roomList || []).forEach((rn) => {
       const rid = roomByName.get(rn);
       if (!rid) return;
       const arr = sAssign.rooms?.[rn] || [];
-      roomsMap[rid] = { gt1: arr[0] || null, gt2: arr[1] || null };
-      if (arr[0] && dutyMatrix[arr[0]]) dutyMatrix[arr[0]][s.id] = 'x';
-      if (arr[1] && dutyMatrix[arr[1]]) dutyMatrix[arr[1]][s.id] = 'x';
+      const gt1 = arr[0] && !isBlockedOnShift(arr[0], s) ? arr[0] : null;
+      const gt2 = arr[1] && !isBlockedOnShift(arr[1], s) ? arr[1] : null;
+      roomsMap[rid] = { gt1, gt2 };
+      if (gt1 && dutyMatrix[gt1]) dutyMatrix[gt1][s.id] = 'x';
+      if (gt2 && dutyMatrix[gt2]) dutyMatrix[gt2][s.id] = 'x';
     });
-    schedSessions[s.id] = { rooms: roomsMap, gt3: [...(sAssign.reserves || [])] };
-    (sAssign.reserves || []).forEach((id) => {
+    const validReserves = (sAssign.reserves || []).filter((id) => !isBlockedOnShift(id, s));
+    schedSessions[s.id] = { rooms: roomsMap, gt3: validReserves };
+    validReserves.forEach((id) => {
       if (dutyMatrix[id]) dutyMatrix[id][s.id] = 'x';
     });
   });
