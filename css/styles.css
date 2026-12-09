@@ -1063,6 +1063,28 @@ textarea:focus {
 /* ========================================================================== */
 /* PRINT MEDIA RULES                                                          */
 /* ========================================================================== */
+@page {
+  margin: 10mm 9mm 14mm 9mm;
+  @top-left { content: ""; }
+  @top-center { content: ""; }
+  @top-right { content: ""; }
+  @bottom-left { content: ""; }
+  @bottom-center {
+    content: "Xếp Giám Thị Coi Thi - Thầy Bạch Anh Tú";
+    font-family: "Times New Roman", "Liberation Serif", "Noto Serif", serif;
+    font-size: 9.5pt;
+    color: #333;
+    vertical-align: middle;
+  }
+  @bottom-right {
+    content: counter(page) "/" counter(pages);
+    font-family: "Times New Roman", "Liberation Serif", "Noto Serif", serif;
+    font-size: 9pt;
+    color: #555;
+    vertical-align: middle;
+  }
+}
+
 @media print {
   body {
     background: #fff;

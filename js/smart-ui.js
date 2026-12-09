@@ -3585,7 +3585,7 @@ export function createSmartController(bridge) {
 
       document.getElementById('s6-print-official').onclick = () => {
         const orient = officialExp.getDocOrientation(officialDocType);
-        document.getElementById('dynamic-print-page').textContent = `@page { size: A4 ${orient}; margin: 9mm; }`;
+        document.getElementById('dynamic-print-page').textContent = `@page { size: A4 ${orient}; }`;
         document.getElementById('print-root').innerHTML = officialPreviewHtml;
         window.print();
       };
@@ -3636,7 +3636,7 @@ export function createSmartController(bridge) {
 
       document.getElementById('s6-print').onclick = () => {
         const def = SMART_REPORT_DEFS.find((d) => d.id === selectedReportId) || SMART_REPORT_DEFS[0];
-        document.getElementById('dynamic-print-page').textContent = `@page { size: A4 ${def.orient}; margin: 9mm; }`;
+        document.getElementById('dynamic-print-page').textContent = `@page { size: A4 ${def.orient}; }`;
         document.getElementById('print-root').innerHTML = smartReportPreviewHtml;
         window.print();
       };

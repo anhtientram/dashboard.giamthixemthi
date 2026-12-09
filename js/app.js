@@ -2387,7 +2387,7 @@ function renderStep5(main, council) {
   document.getElementById('btn-print-doc').onclick = () => {
     const orient = getDocOrientation(previewDocType);
     const pageStyle = document.getElementById('dynamic-print-page');
-    pageStyle.textContent = `@page { size: A4 ${orient}; margin: 9mm; }`;
+    pageStyle.textContent = `@page { size: A4 ${orient}; }`;
     document.getElementById('print-root').innerHTML = previewHtml;
     window.print();
   };
