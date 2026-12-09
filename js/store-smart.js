@@ -237,6 +237,14 @@ export function canPerform(meta, action, exam = null) {
 // ============================================================================
 // 3. CURRENT WORKING SMART EXAM STATE
 // ============================================================================
+export function buildDefaultDecisionText(info = {}) {
+  const unit = [info.orgLine2, info.orgLine3]
+    .map((s) => String(s || '').trim())
+    .filter(Boolean)
+    .join(' - ');
+  return unit ? `(đính kèm quyết định của ${unit})` : '';
+}
+
 export function createDefaultExamInfo(appMeta = {}) {
   const l1 = appMeta.orgLine1 ?? 'SỞ GIÁO DỤC & ĐÀO TẠO TP. HỒ CHÍ MINH';
   const l2 = appMeta.orgLine2 ?? 'TRUNG TÂM GIÁO DỤC NGHỀ NGHIỆP';
@@ -252,6 +260,7 @@ export function createDefaultExamInfo(appMeta = {}) {
     startDate: '2026-12-15',
     endDate: '2026-12-20',
     managerName: '',
+    decisionText: buildDefaultDecisionText({ orgLine2: l2, orgLine3: l3 }),
     extraInfo: 'Phân công theo quy trình lọc 3 nhóm ưu tiên (VP+NV → Biên chế → Thỉnh giảng 3–5 tiết)',
   };
 }
@@ -335,10 +344,14 @@ export function loadSmartExam(appMeta = {}) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object' && parsed.id) {
         const base = createEmptySmartExam(appMeta);
+        const mergedInfo = { ...base.examInfo, ...(parsed.examInfo || {}) };
+        if (parsed.examInfo && parsed.examInfo.decisionText === undefined) {
+          mergedInfo.decisionText = buildDefaultDecisionText(mergedInfo);
+        }
         return {
           ...base,
           ...parsed,
-          examInfo: { ...base.examInfo, ...(parsed.examInfo || {}) },
+          examInfo: mergedInfo,
           formConfig: { ...base.formConfig, ...(parsed.formConfig || {}) },
           scheduleImport: { ...base.scheduleImport, ...(parsed.scheduleImport || {}) },
           filterConfig: { ...base.filterConfig, ...(parsed.filterConfig || {}) },

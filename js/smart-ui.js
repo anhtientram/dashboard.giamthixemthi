@@ -36,6 +36,7 @@ import {
   ROLES,
   appendActivityLog,
   archiveExamToHistory,
+  buildDefaultDecisionText,
   canPerform,
   cloneHistoryToNewExam,
   createEmptySmartExam,
@@ -909,6 +910,7 @@ export function createSmartController(bridge) {
           <div class="field"><label>Ngày bắt đầu</label><input type="date" class="s2-info" data-k="startDate" value="${esc(info.startDate)}" ${canEdit ? '' : 'disabled'} /></div>
           <div class="field"><label>Ngày kết thúc</label><input type="date" class="s2-info" data-k="endDate" value="${esc(info.endDate)}" ${canEdit ? '' : 'disabled'} /></div>
           <div class="field"><label>Người phụ trách phân công giám thị</label><input type="text" class="s2-info" data-k="managerName" value="${esc(info.managerName)}" ${canEdit ? '' : 'disabled'} /></div>
+          <div class="field" style="grid-column:1 / -1"><label>Quyết định đính kèm (hiển thị ngay dưới tiêu đề File 1B)</label><input type="text" id="s2-decisionText" class="s2-info" data-k="decisionText" value="${esc(info.decisionText ?? buildDefaultDecisionText(info))}" placeholder="VD: (đính kèm quyết định số .../QĐ-... ngày .../.../2026 của Giám đốc ...)" ${canEdit ? '' : 'disabled'} /></div>
           <div class="field" style="grid-column:1 / -1"><label>Thông tin hiển thị bổ sung trên biểu mẫu</label><input type="text" class="s2-info" data-k="extraInfo" value="${esc(info.extraInfo)}" ${canEdit ? '' : 'disabled'} /></div>
         </div>
 
@@ -934,9 +936,20 @@ export function createSmartController(bridge) {
 
     main.querySelectorAll('.s2-info').forEach((inp) => {
       inp.oninput = () => {
-        smartExam.examInfo[inp.dataset.k] = inp.value;
-        if (['orgLine1', 'orgLine2', 'orgLine3'].includes(inp.dataset.k)) {
+        const key = inp.dataset.k;
+        const prevAutoDecision = buildDefaultDecisionText(smartExam.examInfo);
+        smartExam.examInfo[key] = inp.value;
+        if (['orgLine1', 'orgLine2', 'orgLine3'].includes(key)) {
           bridge.syncOrgHeaderFromSmart(smartExam.examInfo);
+          if (key === 'orgLine2' || key === 'orgLine3') {
+            const curDec = (smartExam.examInfo.decisionText ?? '').trim();
+            if (!curDec || curDec === prevAutoDecision) {
+              const nextAuto = buildDefaultDecisionText(smartExam.examInfo);
+              smartExam.examInfo.decisionText = nextAuto;
+              const decInp = document.getElementById('s2-decisionText');
+              if (decInp) decInp.value = nextAuto;
+            }
+          }
         }
         saveSmartExam(smartExam);
         if (bridge.onSmartStateMutated) bridge.onSmartStateMutated();
@@ -971,6 +984,9 @@ export function createSmartController(bridge) {
         return;
       }
       smartExam.examInfo = { ...smartExam.examInfo, ...deepClone(tpl.examInfo) };
+      if (!tpl.examInfo || tpl.examInfo.decisionText === undefined) {
+        smartExam.examInfo.decisionText = buildDefaultDecisionText(smartExam.examInfo);
+      }
       smartExam.formConfig = { ...smartExam.formConfig, ...deepClone(tpl.formConfig) };
       bridge.syncOrgHeaderFromSmart(smartExam.examInfo);
       logAndSave('Áp dụng mẫu Hội đồng', tpl.name);

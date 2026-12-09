@@ -2544,7 +2544,10 @@ function buildOfficialCouncil(smartExam, masterDb) {
     cohortTitle: info.examName || info.councilName || '',
     examTitle: smartExam.formConfig?.mainTitle || 'DANH SÁCH GIÁM THỊ COI THI',
     schoolYear: info.schoolYear || '2026 - 2027',
-    decisionText: `(đính kèm quyết định của ${[info.orgLine2, info.orgLine3].filter(Boolean).join(' - ')})`,
+    decisionText:
+      typeof info.decisionText === 'string'
+        ? info.decisionText
+        : `(đính kèm quyết định của ${[info.orgLine2, info.orgLine3].filter(Boolean).join(' - ')})`,
     sessionTimeInfo: info.examPeriodText || '* BUỔI SÁNG: (Bắt đầu từ: 7g30)',
     arrivalNote: smartExam.formConfig?.footerText || '- Giám thị có mặt tại hội đồng thi đúng giờ quy định',
     teachers: finalTeachers,
