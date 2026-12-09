@@ -1566,46 +1566,60 @@ export function proposeSmartAssignment(
         roomsAssign[r] = Array(proctorsPerRoom).fill(null);
       });
       const placedInShift = new Set();
+      const masterById = new Map(masterTeachers.map((t) => [t.id, t]));
 
-      const placeEntry = (entry, preferSlotOrder = null) => {
+      const isBcOrNvEntry = (entry) =>
+        entry.tier === PRIORITY_TIER.VP_NV.code ||
+        entry.tier === PRIORITY_TIER.BC.code ||
+        entry.teacher?.category === 'Biên chế' ||
+        entry.teacher?.category === 'Nhân viên';
+
+      const isWeakEntry = (entry) =>
+        Boolean(
+          entry.teacher?.healthLimited &&
+            Array.isArray(entry.teacher?.allowedRoomNames) &&
+            entry.teacher.allowedRoomNames.length > 0
+        );
+
+      const isOwnSubjEntry = (entry) => {
+        const ts = normalizeSubject(entry.teacher?.subject);
+        return Boolean(ts && examSubjKeys.has(ts));
+      };
+
+      const placeEntryInSlot = (entry, sIdx, extraPenaltyFn = null, roomFilterFn = null) => {
         if (placedInShift.has(entry.teacherId)) return false;
+        if (sIdx < 0 || sIdx >= proctorsPerRoom) return false;
         const t = entry.teacher;
         const tSubj = normalizeSubject(t.subject);
-        const isOwnSubj = Boolean(tSubj && examSubjKeys.has(tSubj));
         let bestRoom = null;
-        let bestSlot = -1;
         let bestScore = Infinity;
 
-        const slotIndices = preferSlotOrder || Array.from({ length: proctorsPerRoom }, (_, i) => i);
-        for (const sIdx of slotIndices) {
-          for (const rmName of roomList) {
-            const slots = roomsAssign[rmName];
-            if (slots[sIdx]) continue;
-            let score = 0;
-            if (t.healthLimited && !isAllowedRoom(t, rmName)) score += 5000;
-            if (roomVisitsByTeacher.has(`${t.id}|${rmName}`)) score += 450;
-            const partners = slots.filter(Boolean);
-            for (const pId of partners) {
-              if (pairVisits.has(pairKey(t.id, pId))) score += 450;
-              const pObj = masterTeachers.find((x) => x.id === pId);
-              const pSubj = pObj ? normalizeSubject(pObj.subject) : '';
-              if (tSubj && pSubj && tSubj === pSubj) score += 60;
-            }
-            // Prefer GT2 (slot 1) over GT1 (slot 0) for own-subject teachers — NEVER exclude them from the session!
-            if (isOwnSubj) score += sIdx === 0 ? 80 : 5;
-            score += rng() * 0.2;
+        for (const rmName of roomList) {
+          const slots = roomsAssign[rmName];
+          if (slots[sIdx]) continue;
+          if (roomFilterFn && !roomFilterFn(rmName, slots)) continue;
+          let score = 0;
+          if (t.healthLimited && !isAllowedRoom(t, rmName)) score += 5000;
+          if (roomVisitsByTeacher.has(`${t.id}|${rmName}`)) score += 450;
+          const partners = slots.filter(Boolean);
+          for (const pId of partners) {
+            if (pairVisits.has(pairKey(t.id, pId))) score += 450;
+            const pObj = masterById.get(pId);
+            const pSubj = pObj ? normalizeSubject(pObj.subject) : '';
+            if (tSubj && pSubj && tSubj === pSubj) score += 60;
+          }
+          if (extraPenaltyFn) score += extraPenaltyFn(rmName);
+          score += rng() * 0.2;
 
-            if (score < bestScore) {
-              bestScore = score;
-              bestRoom = rmName;
-              bestSlot = sIdx;
-            }
+          if (score < bestScore) {
+            bestScore = score;
+            bestRoom = rmName;
           }
         }
 
-        if (bestRoom !== null && bestSlot >= 0) {
+        if (bestRoom !== null) {
           const partners = roomsAssign[bestRoom].filter(Boolean);
-          roomsAssign[bestRoom][bestSlot] = entry.teacherId;
+          roomsAssign[bestRoom][sIdx] = entry.teacherId;
           placedInShift.add(entry.teacherId);
           workedInThisSession.add(entry.teacherId);
           roomVisitsByTeacher.add(`${entry.teacherId}|${bestRoom}`);
@@ -1617,26 +1631,71 @@ export function proposeSmartAssignment(
         return false;
       };
 
-      // Pass 1: Weak-health teachers in subjectRoster into their preferred rooms first
-      const weakEntries = subjectRoster.filter(
-        (e) => e.teacher.healthLimited && Array.isArray(e.teacher.allowedRoomNames) && e.teacher.allowedRoomNames.length > 0
+      const placeEntryBySlotPriority = (entry, slotOrder, extraPenaltyFn = null) => {
+        for (const sIdx of slotOrder) {
+          if (placeEntryInSlot(entry, sIdx, extraPenaltyFn)) return true;
+        }
+        return false;
+      };
+
+      // Mandatory GT1 / GT2 pairing structure:
+      // 1. Fill ALL GT1 (slot 0) strictly with Biên chế / Nhân viên first.
+      // 2. If Biên chế / Nhân viên still has surplus after all GT1 are full, push surplus to GT2 (slot 1 -> slot 2+).
+      // 3. Place Thỉnh giảng into GT2 (slot 1) first; only fill remaining GT1 (slot 0) if Biên chế / Nhân viên < roomCount.
+      const subJitter = new Map(subjectRoster.map((e) => [e.teacherId, rng()]));
+      const bcNvEntries = subjectRoster.filter(isBcOrNvEntry);
+      const tgEntries = subjectRoster.filter((e) => !isBcOrNvEntry(e));
+
+      // Phase 1: GT1 (slot 0) strictly from Biên chế / Nhân viên
+      // Weak-health BC/NV first (locks their allowed rooms), then non-own-subject (so own-subject BC/NV naturally overflow to GT2 if surplus)
+      bcNvEntries.sort(
+        (a, b) =>
+          (isWeakEntry(a) ? 0 : 1) - (isWeakEntry(b) ? 0 : 1) ||
+          (isOwnSubjEntry(a) ? 1 : 0) - (isOwnSubjEntry(b) ? 1 : 0) ||
+          (subJitter.get(a.teacherId) || 0) - (subJitter.get(b.teacherId) || 0)
       );
-      weakEntries.forEach((e) => placeEntry(e));
+      bcNvEntries.forEach((e) => placeEntryInSlot(e, 0));
 
-      // Pass 2: Own-subject teachers in subjectRoster placed preferentially as GT2 (slot 1 -> slot 0)
-      const ownSubjEntries = subjectRoster.filter((e) => {
-        if (placedInShift.has(e.teacherId)) return false;
-        const ts = normalizeSubject(e.teacher.subject);
-        return Boolean(ts && examSubjKeys.has(ts));
+      // Phase 2: Surplus Biên chế / Nhân viên -> GT2 (slot 1), then slot 2+
+      const surplusBcNv = bcNvEntries.filter((e) => !placedInShift.has(e.teacherId));
+      if (surplusBcNv.length > 0 && proctorsPerRoom >= 2) {
+        const weakTgList = tgEntries.filter(isWeakEntry);
+        const surplusSlotOrder = [...Array.from({ length: proctorsPerRoom - 1 }, (_, i) => i + 1), 0];
+        surplusBcNv.sort(
+          (a, b) =>
+            (isWeakEntry(a) ? 0 : 1) - (isWeakEntry(b) ? 0 : 1) ||
+            (subJitter.get(a.teacherId) || 0) - (subJitter.get(b.teacherId) || 0)
+        );
+        const avoidWeakTgRoom = (rmName) => {
+          if (weakTgList.length === 0) return 0;
+          const needed = weakTgList.some((wt) => isAllowedRoom(wt.teacher, rmName));
+          return needed ? 2500 : 0;
+        };
+        surplusBcNv.forEach((e) => placeEntryBySlotPriority(e, surplusSlotOrder, isWeakEntry(e) ? null : avoidWeakTgRoom));
+      } else if (surplusBcNv.length > 0) {
+        surplusBcNv.forEach((e) => placeEntryInSlot(e, 0));
+      }
+
+      // Phase 3: Thỉnh giảng
+      // 3a. Pair into GT2 (slot 1) of rooms that ALREADY have a GT1 (BC/NV) first -> clean GT1: BC/NV + GT2: TG pairing.
+      // 3b. If BC/NV < roomCount and rooms still lack GT1, fill GT1 (slot 0) next so no room has GT2 without GT1,
+      //     then fill any remaining GT2 (slot 1) and slot 2+.
+      const tgFallbackOrder =
+        proctorsPerRoom >= 2
+          ? [0, 1, ...Array.from({ length: proctorsPerRoom - 2 }, (_, i) => i + 2)]
+          : [0];
+      tgEntries.sort(
+        (a, b) =>
+          (isWeakEntry(a) ? 0 : 1) - (isWeakEntry(b) ? 0 : 1) ||
+          (isOwnSubjEntry(a) ? 0 : 1) - (isOwnSubjEntry(b) ? 0 : 1) ||
+          (subJitter.get(a.teacherId) || 0) - (subJitter.get(b.teacherId) || 0)
+      );
+      tgEntries.forEach((e) => {
+        if (proctorsPerRoom >= 2 && placeEntryInSlot(e, 1, null, (_rm, slots) => Boolean(slots[0]))) {
+          return;
+        }
+        placeEntryBySlotPriority(e, tgFallbackOrder);
       });
-      const gt2FirstOrder = proctorsPerRoom >= 2 ? [1, 0, ...Array.from({ length: proctorsPerRoom - 2 }, (_, i) => i + 2)] : [0];
-      ownSubjEntries.forEach((e) => placeEntry(e, gt2FirstOrder));
-
-      // Pass 3: Place all remaining teachers from subjectRoster into remaining open slots
-      const remainingEntries = subjectRoster.filter((e) => !placedInShift.has(e.teacherId));
-      // Shuffle lightly so GT1/GT2 distribution stays balanced across subjects in the session
-      remainingEntries.sort((a, b) => a.jitter - b.jitter);
-      remainingEntries.forEach((e) => placeEntry(e));
 
       const shiftReserves = sessionReserves.filter((id) => !placedInShift.has(id));
       shiftReserves.forEach((id) => workedInThisSession.add(id));

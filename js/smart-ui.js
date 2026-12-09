@@ -2586,7 +2586,7 @@ export function createSmartController(bridge) {
         <div class="card-header">
           <div>
             <h2 class="card-title">Bước 5: Đề xuất Phân công, Kiểm tra Xung đột &amp; Chốt chính thức</h2>
-            <p class="card-desc">Đề xuất xếp giám thị đủ ĐK vào phòng (ưu tiên sức khoẻ yếu đúng phòng, cân bằng ca), cho phép điều chỉnh &amp; lưu nhiều phương án trước khi chốt.</p>
+            <p class="card-desc">Đề xuất tự động ghép cặp theo cấu trúc <strong>GT1: Biên chế / Nhân viên</strong> (ưu tiên xếp hết GT1, nếu dư mới đẩy sang GT2) → tiếp theo <strong>GT2: Thỉnh giảng</strong>; ưu tiên sức khoẻ yếu đúng phòng &amp; tránh lặp phòng/cặp.</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button class="btn btn-sm btn-primary" id="s5-propose" ${canEdit ? '' : 'disabled'}>⚡ Đề xuất tự động</button>
@@ -2911,9 +2911,24 @@ export function createSmartController(bridge) {
         ? PRIORITY_TIER.BC.label
         : PRIORITY_TIER.TG.label;
 
+    const isBcNvTeacher = (t) => Boolean(t && (t.category === 'Biên chế' || t.category === 'Nhân viên' || t.role === 'VP'));
+    let gt1BcNv = 0;
+    let gt1Tg = 0;
+    let gt2BcNv = 0;
+    let gt2Tg = 0;
     const flatRows = [];
     roomList.forEach((rmName) => {
       const slots = sAssign.rooms?.[rmName] || [];
+      const t0 = slots[0] ? tMap.get(slots[0]) : null;
+      const t1 = slots[1] ? tMap.get(slots[1]) : null;
+      if (t0) {
+        if (isBcNvTeacher(t0)) gt1BcNv++;
+        else gt1Tg++;
+      }
+      if (t1) {
+        if (isBcNvTeacher(t1)) gt2BcNv++;
+        else gt2Tg++;
+      }
       for (let i = 0; i < Math.max(proctorsPerRoom, slots.length); i++) {
         flatRows.push({
           isRes: false,
@@ -2949,6 +2964,12 @@ export function createSmartController(bridge) {
               .join('')}
           </div>
           <button class="btn btn-sm btn-outline s5-add-slot-btn" data-sid="${sess.id}" ${canEdit ? '' : 'disabled'}>+ Thêm GT (Phòng / Dự phòng)</button>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;font-size:12.5px">
+          <span class="badge badge-blue">GT1: <strong>${gt1BcNv}</strong> Biên chế/NV${gt1Tg > 0 ? ` · ${gt1Tg} Thỉnh giảng` : ''}</span>
+          ${proctorsPerRoom >= 2 ? `<span class="badge badge-green">GT2: ${gt2BcNv > 0 ? `<strong>${gt2BcNv}</strong> Biên chế/NV dư + ` : ''}<strong>${gt2Tg}</strong> Thỉnh giảng</span>` : ''}
+          <span style="color:#64748b">Cấu trúc ưu tiên: xếp hết GT1 là Biên chế/NV → dư đẩy sang GT2 → tiếp theo là Thỉnh giảng</span>
         </div>
 
         <div class="table-wrap">
